@@ -1215,7 +1215,10 @@ def _seccion_conectividad(conn, disp, sec_info):
                 )
         senal_html = f'<div class="subblock"><h3>Calidad de señal celular durante la sesión</h3>{"".join(barras_s)}</div>'
 
-    scan_txt = f"{conn['wifi_scanning_pct']:.1f}%" if conn["wifi_scanning_pct"] is not None else "N/D"
+    scan_pct = conn.get("wifi_scan_time_pct")
+    if scan_pct is None:
+        scan_pct = conn.get("wifi_scanning_pct")
+    scan_txt = f"{scan_pct:.1f}%" if scan_pct is not None else "N/D"
     filas_conn = [
         f"<td>Cambios de conectividad</td><td>{_esc(conn['cambios_conectividad'] if conn['cambios_conectividad'] is not None else 'N/D')}</td>",
         f"<td>Tiempo radio celular activa</td><td>{_esc(conn['radio_activa_tiempo'] or 'N/D')} ({_esc(radio_txt)})</td>",

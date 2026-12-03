@@ -131,8 +131,8 @@ BH_AP_TEMP_RE = re.compile(r"\bap_temp=([-\d.]+)")
 BH_SKIN_TEMP_RE = re.compile(r"\bskin_temp=([-\d.]+)")
 BH_STATUS_RE = re.compile(r"\bstatus=([a-z-]+)")
 DMESG_MONO_RE = re.compile(r"^\<\d+\>\[\s*([\d.]+)\]")
-THERMAL_MONO_RE = re.compile(r"^\[([\d.]+)\]")
-LMKD_KILL_RE = re.compile(r"Kill(?:ing)?\s+'([^']+)'\s*\((\d+)\)")
+THERMAL_MONO_RE = re.compile(r"^\[\s*([\d.]+)\]")
+LMKD_KILL_RE = re.compile(r"(?:Kill(?:ing)?|Reclaim)\s+'([^']+)'\s*\((\d+)\)")
 
 
 def sanitizar_texto(texto, secretos=None):
@@ -414,11 +414,23 @@ def _decimar_series(puntos, maximo=200):
             elegido = fn(candidatos, key=lambda item: item[1])[0]
             importantes.add(elegido)
 
-    paso = (len(puntos) - 1) / float(maximo - 1)
     indices = set(importantes)
-    for i in range(maximo):
-        indices.add(int(round(i * paso)))
-    return [puntos[idx] for idx in sorted(indices)][:maximo]
+    restantes = max(0, maximo - len(indices))
+    if restantes > 0 and len(puntos) > 2:
+        paso = (len(puntos) - 1) / float(restantes + 1)
+        for i in range(1, restantes + 1):
+            idx = int(round(i * paso))
+            if idx not in indices:
+                indices.add(idx)
+            if len(indices) >= maximo:
+                break
+        if len(indices) < maximo:
+            for idx in range(len(puntos)):
+                if idx not in indices:
+                    indices.add(idx)
+                    if len(indices) >= maximo:
+                        break
+    return [puntos[idx] for idx in sorted(indices)]
 
 
 def _construir_correlaciones(eventos):
@@ -617,6 +629,7 @@ def analizar_dumpstate(lineas):
             "wifi_datos_rx": None,
             "wifi_datos_tx": None,
             "wifi_scanning_pct": None,
+            "wifi_scan_time_pct": None,
         },
         "seguridad": {
             "arranque_verificado": None,
@@ -654,6 +667,10 @@ def analizar_dumpstate(lineas):
     bstats_sub = None
     bstats_power_sub = None
     bstats_conn_sub = None
+    bstats_global_all = {}
+    bstats_global_on_bat = {}
+    bstats_global_has_not_on_bat = False
+    bstats_uid_actual = None
     disk_arrays = {}
     therm_sub = None
     telephony_sims = []
@@ -684,8 +701,8 @@ def analizar_dumpstate(lineas):
     # Estados monotónicos de dmesg y thermal_dump
     max_dmesg_mono = None
     dmesg_eventos_mono = []
+    lmh_raw_mono = []
     lmh_episodios_mono = []
-    ultimo_lmh_mono = -1e9
 
     def _actualizar_temp_max(valor_c, sensor_nombre):
         if valor_c is None or valor_c <= 0 or valor_c > 120:
@@ -727,6 +744,7 @@ def analizar_dumpstate(lineas):
             bstats_sub = None
             bstats_power_sub = None
             bstats_conn_sub = None
+            bstats_uid_actual = None
             bstats_in_history = False
             therm_sub = None
             if seccion == "svc_batterystats" and not bstats_visto:
@@ -1351,6 +1369,7 @@ def analizar_dumpstate(lineas):
             elif s == "Estimated power use (mAh):":
                 bstats_sub = "power_use"
                 bstats_power_sub = None
+                bstats_uid_actual = None
                 continue
             elif s == "All partial wake locks:":
                 bstats_sub = "wakelocks"
@@ -1381,6 +1400,10 @@ def analizar_dumpstate(lineas):
                     bstats_conn_sub = "rsrp"
                 elif s.startswith("Wifi Statistics:"):
                     bstats_conn_sub = "wifi"
+                elif s.startswith("WiFi Scan time:"):
+                    m = re.search(r"\(([\d.]+)%\)", s)
+                    if m:
+                        conn["wifi_scan_time_pct"] = float(m.group(1))
                 elif s.startswith("Wifi data received:"):
                     conn["wifi_datos_rx"] = s.split(":", 1)[1].strip()
                 elif s.startswith("Wifi data sent:"):
@@ -1405,12 +1428,20 @@ def analizar_dumpstate(lineas):
             elif bstats_sub == "power_use":
                 if s == "Global":
                     bstats_power_sub = "global"
-                elif bstats_power_sub == "global" and s.startswith("("):
-                    bstats_power_sub = "global_detail"
-                elif bstats_power_sub == "global":
-                    m = re.match(r"^([a-z_]+):\s+([\d.]+)", s)
-                    if m:
-                        bat["consumo_componentes"][m.group(1)] = float(m.group(2))
+                    bstats_uid_actual = None
+                elif s.startswith("(on battery,") and bstats_power_sub in (
+                    "global",
+                    "global_on_bat",
+                    "global_not_on_bat",
+                ):
+                    bstats_power_sub = "global_on_bat"
+                elif s.startswith("(not on battery,") and bstats_power_sub in (
+                    "global",
+                    "global_on_bat",
+                    "global_not_on_bat",
+                ):
+                    bstats_global_has_not_on_bat = True
+                    bstats_power_sub = "global_not_on_bat"
                 elif s.startswith("UID "):
                     bstats_power_sub = "uids"
                     m_uid = re.match(r"^UID\s+([^:]+):\s+([\d.]+)(.*)$", s)
@@ -1419,18 +1450,45 @@ def analizar_dumpstate(lineas):
                         fg_t = re.search(r"\bfg:\s+[\d.]+\s+\(([^)]+)\)", resto)
                         fgs_t = re.search(r"\bfgs:\s+[\d.]+\s+\(([^)]+)\)", resto)
                         fgs_raw = fgs_t.group(1) if fgs_t else None
-                        bat["consumo_apps"].append(
-                            {
-                                "uid": m_uid.group(1),
-                                "mah": float(m_uid.group(2)),
-                                "tiempo_fg": limpiar_duracion(fg_t.group(1)) if fg_t else None,
-                                "tiempo_fgs": limpiar_duracion(fgs_raw) if fgs_raw else None,
-                                "segundos_fgs": round(duracion_a_segundos(fgs_raw), 1) if fgs_raw else 0.0,
-                            }
+                        bstats_uid_actual = {
+                            "uid": m_uid.group(1),
+                            "mah": float(m_uid.group(2)),
+                            "tiempo_fg": limpiar_duracion(fg_t.group(1)) if fg_t else None,
+                            "tiempo_fgs": limpiar_duracion(fgs_raw) if fgs_raw else None,
+                            "segundos_fgs": round(duracion_a_segundos(fgs_raw), 1) if fgs_raw else 0.0,
+                            "_mah_on_bat": 0.0,
+                            "_tiene_desglose_bat": False,
+                        }
+                        bat["consumo_apps"].append(bstats_uid_actual)
+                    else:
+                        bstats_uid_actual = None
+                elif bstats_power_sub == "global":
+                    m = re.match(r"^([a-z_]+):\s+([\d.]+)", s)
+                    if m:
+                        bstats_global_all[m.group(1)] = float(m.group(2))
+                elif bstats_power_sub == "global_on_bat":
+                    m = re.match(r"^([a-z_]+):\s+([\d.]+)", s)
+                    if m:
+                        comp = m.group(1)
+                        bstats_global_on_bat[comp] = round(
+                            bstats_global_on_bat.get(comp, 0.0) + float(m.group(2)), 3
                         )
+                elif bstats_power_sub == "uids" and bstats_uid_actual is not None:
+                    if s.startswith("(on battery,"):
+                        bstats_uid_actual["_tiene_desglose_bat"] = True
+                        resto_sub = s.split(")", 1)[1] if ")" in s else ""
+                        for _, val_str in re.findall(r"(?:^|\s)([a-z][a-z0-9_]*)=([\d.]+)", resto_sub):
+                            bstats_uid_actual["_mah_on_bat"] += float(val_str)
+                    elif s.startswith("(not on battery,"):
+                        bstats_uid_actual["_tiene_desglose_bat"] = True
+                    elif not s:
+                        bstats_sub = None
+                        bstats_power_sub = None
+                        bstats_uid_actual = None
                 elif not s and bstats_power_sub == "uids":
                     bstats_sub = None
                     bstats_power_sub = None
+                    bstats_uid_actual = None
             elif bstats_sub == "wakelocks":
                 if not s:
                     bstats_sub = None
@@ -1460,10 +1518,10 @@ def analizar_dumpstate(lineas):
                 rt["cpu_load"] = s.split(":", 1)[1].strip()
             else:
                 m_cpu = re.match(
-                    r"^([\d.]+)%\s+(\d+)/([^:]+):\s+([\d.]+)%\s+user\s+\+\s+([\d.]+)%\s+kernel",
+                    r"^([\d.]+)%\s+(\d+)/(.+?):\s+([\d.]+)%\s+user\s+\+\s+([\d.]+)%\s+kernel",
                     s,
                 )
-                if m_cpu and len(rt["top_cpu"]) < 10:
+                if m_cpu:
                     rt["top_cpu"].append(
                         {
                             "pct": float(m_cpu.group(1)),
@@ -1493,7 +1551,8 @@ def analizar_dumpstate(lineas):
                     val_c = float(m_t.group(1))
                     nom_s = m_t.group(2).strip()
                     est_s = int(m_t.group(3))
-                    _actualizar_temp_max(val_c, nom_s)
+                    if therm_sub == "hal":
+                        _actualizar_temp_max(val_c, nom_s)
                     destino = rt["sensores"] if therm_sub == "hal" else rt["sensores_cache"]
                     destino.append(
                         {
@@ -1513,10 +1572,7 @@ def analizar_dumpstate(lineas):
                 datos["rendimiento_termico"]["eventos_lmh"] += 1
                 m_lmh = THERMAL_MONO_RE.match(s)
                 if m_lmh:
-                    mono_ts = float(m_lmh.group(1))
-                    if (mono_ts - ultimo_lmh_mono) >= 60.0 and len(lmh_episodios_mono) < 40:
-                        ultimo_lmh_mono = mono_ts
-                        lmh_episodios_mono.append((mono_ts, s[:120]))
+                    lmh_raw_mono.append((float(m_lmh.group(1)), s[:120]))
             continue
 
         # 6. CONECTIVIDAD Y SEGURIDAD
@@ -1822,6 +1878,22 @@ def analizar_dumpstate(lineas):
     # Sensores térmicos: si HAL estuvo vacío, usar caché
     if not datos["rendimiento_termico"]["sensores"] and datos["rendimiento_termico"]["sensores_cache"]:
         datos["rendimiento_termico"]["sensores"] = datos["rendimiento_termico"]["sensores_cache"]
+        for s_c in datos["rendimiento_termico"]["sensores"]:
+            _actualizar_temp_max(s_c["valor_c"], s_c["nombre"])
+
+    # Ordenar top_cpu por pct descendente y limitar a 10
+    if datos["rendimiento_termico"]["top_cpu"]:
+        datos["rendimiento_termico"]["top_cpu"].sort(key=lambda c: c["pct"], reverse=True)
+        datos["rendimiento_termico"]["top_cpu"] = datos["rendimiento_termico"]["top_cpu"][:10]
+
+    # Ordenar ring buffer circular de thermal_dump y coalescer episodios (gap >= 60s)
+    if lmh_raw_mono:
+        lmh_raw_mono.sort(key=lambda item: item[0])
+        ultimo_lmh_mono = -1e9
+        for mono_ts, texto_lmh in lmh_raw_mono:
+            if (mono_ts - ultimo_lmh_mono) >= 60.0:
+                ultimo_lmh_mono = mono_ts
+                lmh_episodios_mono.append((mono_ts, texto_lmh))
 
     # Conteo total de throttling (episodios LMH en thermal_dump + throttling en logcat)
     datos["rendimiento_termico"]["eventos_throttling"] += len(lmh_episodios_mono)
@@ -1837,6 +1909,24 @@ def analizar_dumpstate(lineas):
         1 for d in datos["estabilidad"]["dmesg_incidentes"] if "oom" in d.lower() or "out of memory" in d.lower()
     )
     datos["memoria"]["eventos_presion_memoria"] = psi_elevado + datos["memoria"]["lmkd_kills"] + oom_dmesg
+
+    # Consolidar consumo de componentes y apps (separando on battery de not on battery)
+    if bstats_global_has_not_on_bat:
+        datos["bateria"]["consumo_componentes"] = bstats_global_on_bat
+    elif bstats_global_all:
+        datos["bateria"]["consumo_componentes"] = bstats_global_all
+
+    apps_filtradas = []
+    for app in datos["bateria"]["consumo_apps"]:
+        tiene_desglose = app.pop("_tiene_desglose_bat", False)
+        mah_on_bat = app.pop("_mah_on_bat", 0.0)
+        if tiene_desglose:
+            mah_val = round(mah_on_bat, 2)
+            if mah_val <= 0.0:
+                continue
+            app["mah"] = mah_val
+        apps_filtradas.append(app)
+    datos["bateria"]["consumo_apps"] = apps_filtradas
 
     # Resolver UIDs de batería y wakelocks usando el mapa de CHECKIN BATTERYSTATS
     for app in datos["bateria"]["consumo_apps"]:
@@ -1985,7 +2075,14 @@ def analizar_dumpstate(lineas):
         )
 
     if boot_epoch is not None:
-        for mono_ts, texto_lmh in lmh_episodios_mono:
+        # shortcut: CLOCK_MONOTONIC pauses during deep sleep so projected LMH/dmesg wall-clock times drift for older events, upgrade if dumpstate exposes CLOCK_BOOTTIME or RTC anchors
+        ventana_mono = max(14400.0, datos["bateria"].get("tiempo_activo_bateria_seg") or 0.0)
+        lmh_para_lt = [
+            (mono_ts, texto_lmh)
+            for mono_ts, texto_lmh in lmh_episodios_mono
+            if max_dmesg_mono is None or 0 <= (max_dmesg_mono - mono_ts) <= ventana_mono
+        ][-40:]
+        for mono_ts, texto_lmh in lmh_para_lt:
             ep = boot_epoch + mono_ts
             if dumpstate_epoch is None or ep <= (dumpstate_epoch + 120):
                 eventos_lt.append(
@@ -2088,23 +2185,39 @@ def analizar_dumpstate(lineas):
     bh_puntos_raw.sort(key=lambda p: p["epoch"])
     series_lt = _decimar_series(bh_puntos_raw, maximo=200)
 
-    # Ventana de sesión reciente (para que reinicios de meses atrás no aplasten la gráfica)
-    epochs_sesion = [p["epoch"] for p in series_lt]
-    for ev in eventos_lt:
-        if ev["categoria"] != "reinicio":
-            epochs_sesion.append(ev["epoch"])
-        elif dumpstate_epoch is not None and (dumpstate_epoch - ev["epoch"]) <= 7 * 86400:
-            epochs_sesion.append(ev["epoch"])
-    if dumpstate_epoch is not None:
-        epochs_sesion.append(dumpstate_epoch)
-
-    if epochs_sesion:
-        v_ini = min(epochs_sesion)
-        v_fin = max(epochs_sesion)
-        if v_fin - v_ini < 60:
-            v_ini -= 300
+    # Ventana de sesión reciente (anclada a series de Battery History si existen)
+    if len(series_lt) >= 2:
+        v_ini = min(p["epoch"] for p in series_lt)
+        v_fin = max(p["epoch"] for p in series_lt)
+        if dumpstate_epoch is not None:
+            v_fin = max(v_fin, dumpstate_epoch)
     else:
-        v_ini = v_fin = None
+        epochs_sesion = [p["epoch"] for p in series_lt]
+        if dumpstate_epoch is not None:
+            epochs_sesion.append(dumpstate_epoch)
+            recientes = [
+                ev["epoch"]
+                for ev in eventos_lt
+                if ev["categoria"] != "reinicio" and (dumpstate_epoch - ev["epoch"]) <= 86400
+            ]
+            if recientes:
+                epochs_sesion.extend(recientes)
+            else:
+                epochs_sesion.extend(
+                    ev["epoch"] for ev in eventos_lt if ev["categoria"] != "reinicio"
+                )
+        else:
+            epochs_sesion.extend(
+                ev["epoch"] for ev in eventos_lt if ev["categoria"] != "reinicio"
+            )
+        if epochs_sesion:
+            v_ini = min(epochs_sesion)
+            v_fin = max(epochs_sesion)
+        else:
+            v_ini = v_fin = None
+
+    if v_ini is not None and v_fin is not None and v_fin - v_ini < 60:
+        v_ini -= 300
 
     todos_epochs = [p["epoch"] for p in series_lt] + [e["epoch"] for e in eventos_lt]
     t_ini = min(todos_epochs) if todos_epochs else None
@@ -2400,6 +2513,7 @@ def diagnosticar(datos):
     estado_ram_sec = "bueno"
     psi_mem_full60 = mem["psi"].get("full", {}).get("avg60", 0.0)
     lmkd_kills = mem.get("lmkd_kills", 0)
+    ram_baja = mem["estado_ram"] in ("low", "critical")
     if psi_mem_full60 >= 5.0:
         puntos -= 8
         estado_ram_sec = "atencion"
@@ -2411,16 +2525,25 @@ def diagnosticar(datos):
             "Cierra apps muy pesadas que queden en segundo plano o reinicia el equipo.",
             f"PSI memory full avg60={psi_mem_full60}%",
         )
-    elif lmkd_kills >= 10:
+    elif ram_baja or lmkd_kills >= 10:
         puntos -= 4
         estado_ram_sec = "atencion"
+        if ram_baja and lmkd_kills >= 10:
+            tit_ram = f"Memoria RAM en estado {mem['estado_ram']} ({lmkd_kills} cierres LMKD)"
+            exp_ram = "La memoria disponible cayó a nivel crítico y el gestor LMKD cerró procesos en segundo plano para liberar RAM."
+        elif ram_baja:
+            tit_ram = f"Memoria RAM en estado {mem['estado_ram']}"
+            exp_ram = "Android reportó memoria disponible en nivel bajo/crítico al capturar el informe."
+        else:
+            tit_ram = f"Cierres por falta de memoria ({lmkd_kills} kills LMKD)"
+            exp_ram = "El gestor de memoria cerró procesos en segundo plano para liberar RAM."
         agregar(
             "atencion",
             "Memoria RAM",
-            f"Cierres por falta de memoria ({lmkd_kills} kills LMKD)",
-            "El gestor de memoria cerró procesos en segundo plano para liberar RAM.",
+            tit_ram,
+            exp_ram,
             "Evita mantener varias apps muy pesadas abiertas a la vez.",
-            f"lmkd_kills={lmkd_kills}",
+            f"Estado RAM={mem['estado_ram'] or 'normal'}, lmkd_kills={lmkd_kills}",
         )
     elif mem["total_kb"]:
         estado_ram_sec = "optimo"
@@ -2606,22 +2729,36 @@ def diagnosticar(datos):
     conn = datos["conectividad"]
     estado_conn_sec = "bueno"
     pobre_pct = conn["senal_distribucion"].get("poor", 0.0) + conn["senal_distribucion"].get("very poor", 0.0)
+    t_bat_seg = bat.get("tiempo_en_bateria_seg")
+    sesion_bat_valida = t_bat_seg is None or t_bat_seg >= 1800
 
-    if conn["wifi_activo"] is False and (
-        (conn["wifi_scanning_pct"] or 0.0) >= 80.0 or conn["escaneo_siempre_activo"]
-    ):
+    scan_real_activo = (
+        conn["escaneo_siempre_activo"] is True
+        or (conn["wifi_scan_time_pct"] is not None and conn["wifi_scan_time_pct"] >= 5.0)
+        or (
+            conn["wifi_scan_time_pct"] is None
+            and conn["escaneo_siempre_activo"] is not False
+            and (conn["wifi_scanning_pct"] or 0.0) >= 80.0
+        )
+    )
+    if conn["wifi_activo"] is False and scan_real_activo:
         puntos -= 3
         estado_conn_sec = "atencion"
+        scan_det = (
+            f"scan_time={conn['wifi_scan_time_pct']:.1f}%"
+            if conn["wifi_scan_time_pct"] is not None
+            else f"scanning={conn['wifi_scanning_pct'] or 0:.0f}%"
+        )
         agregar(
             "atencion",
             "Conectividad",
             "Búsqueda de Wi-Fi activa en segundo plano con Wi-Fi apagado",
             "Aunque apagaste el Wi-Fi, el teléfono sigue escaneando redes constantemente para mejorar la ubicación.",
             "Si quieres ahorrar un poco de batería, ve a Ajustes → Ubicación → Servicios de ubicación → Búsqueda de Wi-Fi y desactívalo.",
-            f"Wi-Fi apagado, scanning={conn['wifi_scanning_pct'] or 0:.0f}%, ScanAlwaysAvailable={conn['escaneo_siempre_activo']}",
+            f"Wi-Fi apagado, {scan_det}, ScanAlwaysAvailable={conn['escaneo_siempre_activo']}",
         )
 
-    if (conn["radio_activa_pct"] or 0.0) >= 75.0:
+    if sesion_bat_valida and (conn["radio_activa_pct"] or 0.0) >= 75.0:
         puntos -= 3
         estado_conn_sec = "atencion"
         agregar(
@@ -2632,7 +2769,7 @@ def diagnosticar(datos):
             "Usa Wi-Fi cuando estés en casa u oficina para reducir consumo y temperatura.",
             f"Radio activa {conn['radio_activa_pct']:.1f}%, RX {conn['datos_movil_rx']}, TX {conn['datos_movil_tx']}",
         )
-    elif pobre_pct > 15.0:
+    elif sesion_bat_valida and pobre_pct > 15.0:
         puntos -= 3
         estado_conn_sec = "atencion"
         agregar(

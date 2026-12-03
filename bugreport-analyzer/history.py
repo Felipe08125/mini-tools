@@ -391,6 +391,8 @@ def comparar_reportes(actual, anterior):
     }
 
     # Comparación de apps consumidoras de batería
+    t_bat_act = bat_act.get("tiempo_en_bateria_seg")
+    sesion_bat_corta = t_bat_act is not None and t_bat_act < 1800
     mapa_bat_ant = {a["paquete"]: a for a in anterior.get("top_procesos", {}).get("bateria", [])}
     mapa_bat_act = {a["paquete"]: a for a in actual.get("top_procesos", {}).get("bateria", [])}
     apps_bateria_delta = []
@@ -406,13 +408,14 @@ def comparar_reportes(actual, anterior):
         delta_fgs = round(fgs_act - fgs_ant, 1)
 
         es_sospechosa = False
-        if a_ant is None and (mah_act >= 100.0 or fgs_act >= 900.0):
-            es_sospechosa = True
-        elif a_ant is not None and (
-            (delta_mah >= 50.0 and mah_ant > 0 and (delta_mah / mah_ant) >= 0.30)
-            or delta_fgs >= 900.0
-        ):
-            es_sospechosa = True
+        if not sesion_bat_corta:
+            if a_ant is None and (mah_act >= 100.0 or fgs_act >= 900.0):
+                es_sospechosa = True
+            elif a_ant is not None and (
+                (delta_mah >= 50.0 and mah_ant > 0 and (delta_mah / mah_ant) >= 0.30)
+                or delta_fgs >= 900.0
+            ):
+                es_sospechosa = True
 
         item = {
             "paquete": pkg,
