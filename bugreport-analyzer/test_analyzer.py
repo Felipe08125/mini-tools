@@ -692,6 +692,158 @@ class TestBugreportAnalyzer(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extraer_zip_seguro(mal_zip, rep_dir / "zip_test")
 
+    def test_on_battery_vs_not_on_battery_y_reglas_android17(self):
+        dump = """========================================================
+== dumpstate: 2026-11-20 15:37:00
+========================================================
+
+------ DUMPSYS CRITICAL (/system/bin/dumpsys) ------
+DUMP OF SERVICE CRITICAL cpuinfo:
+Load: 2.00 / 1.50 / 1.00
+CPU usage from 1000ms to 0ms ago:
+  0.8% 907/kworker/u16:2-memlat_wq: 0% user + 0.8% kernel
+  5.2% 2963/system_server: 2.0% user + 3.2% kernel
+------ 0.100s was the duration of 'DUMPSYS CRITICAL' ------
+
+------ SYSTEM LOG (logcat -v threadtime -v printable -v uid -d *:v) ------
+11-13 08:36:05.000 10361  6461  6521 E AndroidRuntime: FATAL EXCEPTION: main
+11-13 08:36:05.000 10361  6461  6521 E AndroidRuntime: Process: com.example.oldcrash, PID: 6461
+11-13 08:36:05.000 10361  6461  6521 E AndroidRuntime: java.lang.RuntimeException: boom
+11-20 15:14:54.289  lmkd  1048  1048 I lmkd    : Reclaim 'com.example.bg' (26665), uid 10087, oom_score_adj 995, state 19(0) to free 84088kB rss
+------ 0.100s was the duration of 'SYSTEM LOG' ------
+
+------ KERNEL LOG (dmesg) ------
+<6>[260900.000000][ T100] init: alive
+------ 0.010s was the duration of 'KERNEL LOG (dmesg)' ------
+
+------ THERMAL DUMP (/proc/sec_pm_log/thermal_log) ------
+[251300.000000] Start lmh cpu7 @2995
+[    13.193785] Start lmh cpu2 @3072
+[260700.000000] Start lmh cpu7 @3398
+------ 0.001s was the duration of 'THERMAL DUMP' ------
+
+------ PSI memory (/proc/pressure/memory) ------
+some avg10=1.00 avg60=1.00 avg300=0.50 total=100
+full avg10=0.80 avg60=0.80 avg300=0.40 total=80
+------ 0.001s was the duration of 'PSI memory' ------
+
+------ DUMPSYS HIGH (/system/bin/dumpsys) ------
+DUMP OF SERVICE HIGH meminfo:
+Total RAM: 11,350,572K (status critical)
+--------- 0.010s was the duration of dumpsys HIGH meminfo
+
+------ DUMPSYS NORMAL (/system/bin/dumpsys) ------
+DUMP OF SERVICE batterystats:
+  Battery History [Format: 2] (3% used):
+    11-20 14:08:49.000 RESET:TIME: 2026-11-20-14-08-49-000
+    11-20 14:08:49.100 072 c2500024 status=discharging temp=294 volt=4026 ap_temp=36.2 skin_temp=33.4
+    11-20 14:13:53.000 072 c2980024 temp=304 volt=4010 ap_temp=43.7 skin_temp=35.4
+Statistics since last charge:
+  Estimated battery capacity: 5000 mAh
+  Time on battery: 1m 14s 0ms (1.4%) realtime, 1m 14s 0ms (100.0%) uptime
+  Discharge: 14.7 mAh
+  CONNECTIVITY POWER SUMMARY START
+  Cellular Statistics:
+     Cellular kernel active time: 1m 14s 0ms (100.0%)
+     Cellular data received: 1.15MB
+     Cellular data sent: 101.47KB
+  Wifi Statistics:
+     WiFi Scan time:  0ms (0.0%)
+     Wifi data received: 0B
+     Wifi data sent: 0B
+     Wifi states:
+       scanning 1m 14s 0ms (100.0%)
+  Estimated power use (mAh):
+      Global
+      screen: 5.19 apps: 5.19
+      mobile_radio: 153 apps: 153
+        (on battery, screen on)
+        screen: 5.17 apps: 5.17
+        mobile_radio: 2.23 apps: 2.23
+        (not on battery, screen off/doze)
+        mobile_radio: 150 apps: 150
+    UID -5: 145 bg: 145
+        mobile_radio=145 mobile_radio:bg=145
+        (not on battery, screen off/doze) mobile_radio=145 mobile_radio:bg=145
+    UID u0a352: 26.4 fg: 7.48 (6m 44s 0ms)
+        screen=5.19 cpu=10.9 mobile_radio=6.42
+        (on battery, screen on) screen=5.17 cpu=1.47 cpu:bg=1.47 mobile_radio=2.19 mobile_radio:bg=2.19
+        (not on battery, screen on) screen=0.0184 cpu=9.43 mobile_radio=4.23
+    UID u0a49: 5.22 fg: 0.870 (8m 38s 0ms) fgs: 3.74 (1h 15m 14s 0ms)
+        (on battery, screen on) cpu=0.09 cpu:bg=0.09
+        (not on battery, screen off/doze) cpu=5.13 cpu:fgs=3.73
+--------- 0.020s was the duration of dumpsys batterystats
+
+DUMP OF SERVICE thermalservice:
+  Thermal Status: 0
+  Cached temperatures:
+  \tTemperature{mValue=44.9, mType=0, mName=AP, mStatus=0}
+  Current temperatures from HAL:
+  \tTemperature{mValue=37.7, mType=0, mName=AP, mStatus=0}
+--------- 0.010s was the duration of dumpsys thermalservice
+
+DUMP OF SERVICE wifi:
+  ScanAlwaysAvailable false
+  Wi-Fi is disabled
+--------- 0.010s was the duration of dumpsys wifi
+"""
+        datos = analizar_dumpstate(io.StringIO(dump))
+        diag = diagnosticar(datos)
+
+        # 1) Consumo on-battery separado de not-on-battery (UID -5 con 0 en batería excluido)
+        self.assertAlmostEqual(datos["bateria"]["consumo_componentes"]["screen"], 5.17, places=2)
+        self.assertAlmostEqual(datos["bateria"]["consumo_componentes"]["mobile_radio"], 2.23, places=2)
+        apps = {a["uid"]: a for a in datos["bateria"]["consumo_apps"]}
+        self.assertNotIn("-5", apps)
+        self.assertAlmostEqual(apps["u0a352"]["mah"], 8.83, places=2)
+        self.assertAlmostEqual(apps["u0a49"]["mah"], 0.09, places=2)
+
+        # 2) LMKD Reclaim y RAM status critical
+        self.assertEqual(datos["memoria"]["lmkd_kills"], 1)
+        self.assertEqual(datos["memoria"]["eventos_presion_memoria"], 1)
+        self.assertEqual(diag["secciones"]["memoria"]["estado"], "atencion")
+
+        # 3) THERMAL DUMP ordenado con espacios y sin eventos viejos en timeline
+        rt = datos["rendimiento_termico"]
+        self.assertEqual(rt["eventos_lmh"], 3)
+        self.assertEqual(rt["eventos_throttling"], 3)
+        self.assertEqual(rt["temperatura_max_c"], 43.7)  # Cached 44.9 no debe contaminar
+        self.assertEqual(rt["top_cpu"][0]["nombre"], "system_server")
+        self.assertEqual(rt["top_cpu"][1]["nombre"], "kworker/u16:2-memlat_wq")
+
+        # 4) Conectividad: sin falsos positivos por scan 0% ni sesión corta de 74s
+        titulos = [h["titulo"] for h in diag["hallazgos"]]
+        self.assertFalse(any("Wi-Fi" in t for t in titulos))
+        self.assertFalse(any("datos móviles" in t for t in titulos))
+        html_out = generar_html(datos, diag)
+        self.assertIn("0.0%", html_out)
+
+        # 5) Ventana reciente anclada a series de Battery History (no estirada al 11-13)
+        lt = datos["linea_tiempo"]
+        self.assertGreaterEqual(lt["ventana_inicio_epoch"], 1795183729.0 - 1.0)
+        lmh_evs = [e for e in lt["eventos"] if e["tipo"] == "throttling_lmh"]
+        self.assertEqual(len(lmh_evs), 2)  # [13.19s] fuera de ventana reciente
+
+        # 6) Comparativa histórica en sesión corta no marca falsa regresión de AOD
+        datos_prev = analizar_dumpstate(io.StringIO(DUMPSTATE_SANO))
+        s_prev = construir_metrics_summary(datos_prev, diagnosticar(datos_prev), fecha_iso="2026-11-18")
+        s_curr = construir_metrics_summary(datos, diag, fecha_iso="2026-11-20")
+        diff = comparar_reportes(s_curr, s_prev)
+        self.assertEqual(diff["apps_drenaje_nuevo"], [])
+
+    def test_decimar_series_preserva_ultimo_punto(self):
+        from parser import _decimar_series
+
+        puntos = [
+            {"epoch": float(i), "ap_c": 35.0 + (i == 50) * 15.0, "skin_c": 32.0, "bat_c": 30.0, "volt_mv": 4000}
+            for i in range(250)
+        ]
+        res = _decimar_series(puntos, maximo=200)
+        self.assertLessEqual(len(res), 200)
+        self.assertEqual(res[0]["epoch"], 0.0)
+        self.assertEqual(res[-1]["epoch"], 249.0)
+        self.assertTrue(any(p["epoch"] == 50.0 for p in res))
+
 
 if __name__ == "__main__":
     unittest.main()
