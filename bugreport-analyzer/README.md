@@ -67,7 +67,7 @@ Cada carpeta analizada en `report/<fecha>/` guarda:
 - Un archivo vacío, dañado o que no es un bugreport se rechaza con un mensaje; no genera informe.
 - Una línea cortada o no numérica se ignora y el resto del informe se analiza igual.
 - Knox alterado, bootloader desbloqueado, arranque no verificado o falta de cifrado son hallazgos críticos.
-- Los apagados por batería agotada restan puntos solo si hubo dos o más en los 30 días previos al informe.
+- Los reinicios por fallo y los apagados por batería agotada (dos o más) restan puntos solo durante los 30 días previos al informe; los anteriores siguen en el historial.
 
 ## Pruebas
 

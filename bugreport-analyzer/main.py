@@ -30,6 +30,7 @@ from dumpstate_parser import (  # noqa: E402
     analizar_dumpstate,
     diagnosticar,
     formatear_kb,
+    reinicios_recientes,
 )
 
 
@@ -98,9 +99,9 @@ def imprimir_resumen_consola(datos, diag, ruta_html, diff=None):
     elif temp_extra:
         temp_extra += ")"
     print(f"  🌡️  Temperatura:    {ESTADO_TERMICO.get(rt['estado_termico'], 'N/D')}{temp_extra}")
-    anormales = sum(1 for r in est["reinicios"] if r["categoria"] == "anormal")
+    anormales = len(reinicios_recientes(datos, "anormal"))
     crashes = len(est["crashes_java"]) + len(est["crashes_nativos"])
-    print(f"  🛡️  Estabilidad:    {anormales} reinicios anormales · {crashes} cierres puntuales en log")
+    print(f"  🛡️  Estabilidad:    {anormales} reinicios anormales recientes · {crashes} cierres puntuales en log")
     print(f"  🔒 Seguridad:      Arranque {seg['arranque_verificado'] or 'N/D'} · Cifrado {'N/D' if seg['cifrado'] is None else 'sí' if seg['cifrado'] else 'no'}")
 
     if diff:

@@ -902,6 +902,29 @@ class TestAuditoria(unittest.TestCase):
         self.assertEqual(diagnostico(vencido, limite), (limpio, False))
         self.assertEqual(diagnostico("sin fecha", limite), (limpio - 3, True))
 
+    def test_reinicios_por_fallo_restan_solo_30_dias(self):
+        def informe(fecha):
+            datos = analizar_dumpstate(io.StringIO(DUMPSTATE_SANO))  # informe del 2026-06-15 12:00:00
+            datos["estabilidad"]["reinicios"] = [
+                {"fecha": fecha, "tipo": "REBOOT", "motivo": "kernel panic", "categoria": "anormal"}
+            ]
+            diag = diagnosticar(datos)
+            return diag, generar_html(datos, diag), construir_metrics_summary(datos, diag)
+
+        reciente, html_reciente, _ = informe("2026-05-16 12:00:00-0300")
+        antiguo, html_antiguo, resumen = informe("2026-05-16 11:59:59-0300")
+        sin_fecha, _, _ = informe("sin fecha")
+
+        self.assertEqual(reciente["secciones"]["estabilidad"]["estado"], "critico")
+        self.assertEqual(sin_fecha["puntuacion"], reciente["puntuacion"])
+        self.assertEqual(antiguo["puntuacion"], reciente["puntuacion"] + 20)
+        self.assertNotEqual(antiguo["nivel_global"], "critico")
+        self.assertIn("1 fallos graves", html_reciente)
+        self.assertIn("0 fallos graves", html_antiguo)
+        # El antiguo se menciona y sigue en el historial
+        self.assertIn("El historial guarda 1 más antiguo(s)", html_antiguo)
+        self.assertEqual(resumen["estabilidad"]["reinicios_anormales"], 1)
+
     def test_fin_de_throttling_no_cuenta_como_evento(self):
         log = "------ SYSTEM LOG (logcat) ------\n" + "".join(
             f"11-20 14:{m}:00.000  1000  2000  2000 I BrightnessThermalClamper: New thermal throttling status = {v}\n"

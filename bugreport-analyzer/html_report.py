@@ -1,7 +1,7 @@
 import html
 import json
 
-from dumpstate_parser import formatear_bytes, formatear_kb, total_anr
+from dumpstate_parser import formatear_bytes, formatear_kb, reinicios_recientes, total_anr
 
 
 ETIQUETAS_ESTADO = {
@@ -1312,7 +1312,7 @@ def generar_html(datos, diag, diff=None, historial=None):
         )
 
     ap_temp = next((s["valor_c"] for s in rt["sensores"] if s["nombre"] == "AP"), None)
-    anormales = sum(1 for r in est["reinicios"] if r["categoria"] == "anormal")
+    anormales = len(reinicios_recientes(datos, "anormal"))
     nivel_txt = bat["nivel"] if bat["nivel"] is not None else "?"
     resumen_exec = "".join(
         [

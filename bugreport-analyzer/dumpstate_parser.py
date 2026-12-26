@@ -102,8 +102,8 @@ MOTIVOS_REINICIO_NORMAL = {
     "silent",
 }
 
-# Los apagados por batería agotada más antiguos que esto siguen en el historial, pero no restan puntos
-DIAS_APAGADO_RECIENTE = 30
+# Los apagados sin batería y reinicios por fallo más antiguos siguen en el historial, pero no restan puntos
+DIAS_REINICIO_RECIENTE = 30
 
 MOTIVOS_SIN_BATERIA = {"no power", "low battery", "low_battery"}
 
@@ -2261,6 +2261,21 @@ def _explicar_crash_nativo(crash):
     )
 
 
+def reinicios_recientes(datos, categoria):
+    """Reinicios de una categoría en los DIAS_REINICIO_RECIENTE previos al informe."""
+    fecha_informe = _parsear_fecha_str_wall_epoch(datos["dispositivo"]["fecha_informe"])
+
+    def _es_reciente(fecha):
+        epoch = _parsear_fecha_str_wall_epoch(fecha)
+        if epoch is None or fecha_informe is None:
+            return True  # sin fecha no se puede descartar
+        return fecha_informe - epoch <= DIAS_REINICIO_RECIENTE * 86400
+
+    return [
+        r for r in datos["estabilidad"]["reinicios"] if r["categoria"] == categoria and _es_reciente(r["fecha"])
+    ]
+
+
 def diagnosticar(datos):
     """Evalúa todas las métricas, calcula puntuación /100 y genera hallazgos no técnicos."""
     puntos = 100
@@ -2307,17 +2322,7 @@ def diagnosticar(datos):
     asoc = bat["salud_asoc_pct"]
     temp_bat = bat["temperatura_c"]
     ciclos = bat["ciclos"]
-    fecha_informe = _parsear_fecha_str_wall_epoch(datos["dispositivo"]["fecha_informe"])
-
-    def _es_reciente(fecha):
-        epoch = _parsear_fecha_str_wall_epoch(fecha)
-        if epoch is None or fecha_informe is None:
-            return True  # sin fecha no se puede descartar
-        return fecha_informe - epoch <= DIAS_APAGADO_RECIENTE * 86400
-
-    apagados_cero = sum(
-        1 for r in est["reinicios"] if r["categoria"] == "sin_bateria" and _es_reciente(r["fecha"])
-    )
+    apagados_cero = len(reinicios_recientes(datos, "sin_bateria"))
 
     if asoc is not None:
         if asoc >= 90:
@@ -2409,7 +2414,7 @@ def diagnosticar(datos):
         agregar(
             "atencion",
             "Batería",
-            f"{apagados_cero} apagados por batería agotada en los últimos {DIAS_APAGADO_RECIENTE} días",
+            f"{apagados_cero} apagados por batería agotada en los últimos {DIAS_REINICIO_RECIENTE} días",
             "El teléfono se apagó por completo varias veces por quedarse sin energía.",
             "Procura cargarlo antes de llegar al 10–15% para evitar estrés innecesario en la batería.",
             f"Eventos 'no power' recientes: {apagados_cero}",
@@ -2650,7 +2655,8 @@ def diagnosticar(datos):
 
     # --- 5. Estabilidad ---
     estado_est_sec = "optimo"
-    reinicios_anormales = [r for r in est["reinicios"] if r["categoria"] == "anormal"]
+    reinicios_anormales = reinicios_recientes(datos, "anormal")
+    fallos_antiguos = sum(1 for r in est["reinicios"] if r["categoria"] == "anormal") - len(reinicios_anormales)
     dropbox_crit = est["dropbox_crashes"]["system_server"] + est["dropbox_crashes"]["watchdog"]
     anr_total = total_anr(est)
 
@@ -2660,7 +2666,7 @@ def diagnosticar(datos):
         agregar(
             "critico",
             "Estabilidad",
-            f"{len(reinicios_anormales)} reinicio(s) inesperado(s)",
+            f"{len(reinicios_anormales)} reinicio(s) inesperado(s) en los últimos {DIAS_REINICIO_RECIENTE} días",
             "El teléfono se reinició por un fallo interno de sistema o hardware.",
             "Actualiza el software del teléfono y vigila si se repite.",
             "; ".join(f"{r['fecha']} {r['motivo']}" for r in reinicios_anormales[:3]),
@@ -2669,8 +2675,10 @@ def diagnosticar(datos):
         agregar(
             "bien",
             "Estabilidad",
-            "Sin reinicios por fallos de sistema",
-            "Ningún reinicio del historial se debe a un fallo interno del sistema o del hardware.",
+            f"Sin reinicios por fallos de sistema en los últimos {DIAS_REINICIO_RECIENTE} días",
+            f"El historial guarda {fallos_antiguos} más antiguo(s), que ya no resta(n) puntos."
+            if fallos_antiguos
+            else "Ningún reinicio del historial se debe a un fallo interno del sistema o del hardware.",
             "Ninguna acción necesaria.",
             f"{len(est['reinicios'])} eventos en historial de reinicios",
         )
