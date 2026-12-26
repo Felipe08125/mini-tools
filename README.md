@@ -13,6 +13,9 @@ Colección de scripts pequeños que voy haciendo para resolver cosas del día a 
 mini-tools/
 ├── bugreport-analyzer/
 │   ├── main.py
+│   ├── discovery.py
+│   ├── dumpstate_parser.py
+│   ├── history.py
 │   ├── html_report.py
 │   ├── test_analyzer.py
 │   └── README.md
