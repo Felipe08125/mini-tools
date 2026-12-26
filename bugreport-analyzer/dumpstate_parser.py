@@ -82,6 +82,16 @@ ESTADO_TERMICO = {
     6: "Apagado térmico inminente",
 }
 
+NOMBRES_SECCION = {
+    "bateria": "Batería",
+    "almacenamiento": "Almacenamiento",
+    "memoria": "Memoria RAM",
+    "temperatura": "Temperatura",
+    "estabilidad": "Estabilidad",
+    "conectividad": "Conectividad",
+    "seguridad": "Seguridad",
+}
+
 MOTIVOS_REINICIO_NORMAL = {
     "userrequested",
     "recovery",
@@ -118,6 +128,8 @@ MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
 IMEI_KEY_RE = re.compile(r"(?i)\b(imei|meid|esn|imsi|iccid)\s*([:=]\s*)([A-Za-z0-9_-]{8,20})")
 SSID_KEY_RE = re.compile(r'(?i)\b(ssid)\s*([:=]\s*)("[^"]*"|[^\s,}\]]+)')
 SERIAL_KEY_RE = re.compile(r"(?i)\b(serialno|serial_number|androidboot\.serialno)\s*([:=]\s*)([A-Za-z0-9_-]{6,})")
+# (?!com\.|org\.) evita confundir con correos los wake locks tipo "Nombre@com.android.x"
+CORREO_RE = re.compile(r"[\w.+-]+@(?!com\.|org\.)[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b")
 WIFI_SSID_CAPTURE_RE = re.compile(r'(?i)\bssid\s*[:=]\s*"([^"]+)"|\bSSID:\s*([^,\s}]+)')
 
 # Regex para Battery History y timestamps monotónicos
@@ -136,7 +148,7 @@ LMKD_KILL_RE = re.compile(r"(?:Kill(?:ing)?|Reclaim)\s+'([^']+)'\s*\((\d+)\)")
 
 
 def sanitizar_texto(texto, secretos=None):
-    """Anonimiza IMEI, direcciones MAC, SSIDs Wi-Fi y secretos capturados en tiempo de parseo."""
+    """Anonimiza IMEI, direcciones MAC, SSIDs Wi-Fi, correos y secretos capturados en tiempo de parseo."""
     if texto is None:
         return None
     s = str(texto)
@@ -152,6 +164,7 @@ def sanitizar_texto(texto, secretos=None):
     s = IMEI_KEY_RE.sub(r"\1\2[IMEI_REDACTED]", s)
     s = SSID_KEY_RE.sub(r"\1\2[SSID_REDACTED]", s)
     s = SERIAL_KEY_RE.sub(r"\1\2[SERIAL_REDACTED]", s)
+    s = CORREO_RE.sub("[CORREO_REDACTED]", s)
     return s
 
 
@@ -248,6 +261,17 @@ def _formatear_oneui(valor_raw):
 def _int_limpio(texto):
     """Convierte enteros con comas ('11,350,572') a int."""
     return int(texto.replace(",", "").strip())
+
+
+def _valor_int(linea):
+    """Lee el entero de una línea 'clave: 123 ...'; None si falta o no es numérico (informe cortado)."""
+    m = re.match(r"[^:]*:\s*(-?\d+)", linea)
+    return int(m.group(1)) if m else None
+
+
+def total_anr(est):
+    """Cuenta ANR sin duplicar: el mismo bloqueo suele figurar en logcat y como traza en /data/anr."""
+    return max(len(est["anrs_logcat"]), len(est["anr_archivos"]))
 
 
 def _dt_to_wall_epoch(dt):
@@ -363,7 +387,6 @@ def _detectar_seccion(line):
             "wifi": "svc_wifi",
             "telephony.registry": "svc_telephony",
             "adb": "svc_adb",
-            "dropbox": "svc_dropbox",
         }
         return mapa.get(nombre, "__other_service__")
 
@@ -501,14 +524,11 @@ def analizar_dumpstate(lineas):
             "soc": None,
             "hardware": None,
             "android": None,
-            "sdk": None,
             "oneui": None,
             "compilacion": None,
             "parche_seguridad": None,
             "operador": None,
-            "zona_horaria": None,
             "uptime_texto": None,
-            "load_avg": None,
             "tiempo_arranque_ms": None,
             "total_paquetes": 0,
         },
@@ -520,15 +540,12 @@ def analizar_dumpstate(lineas):
             "voltaje_mv": None,
             "temperatura_c": None,
             "corriente_ma": None,
-            "tecnologia": None,
             "capacidad_diseno_mah": None,
             "salud_asoc_pct": None,
             "ciclos": None,
             "primer_uso": None,
             "proteccion_modo": None,
             "proteccion_limite": None,
-            "carga_rapida": None,
-            "carga_super_rapida": None,
             "tiempo_en_bateria": None,
             "tiempo_en_bateria_seg": None,
             "tiempo_activo_bateria_seg": None,
@@ -542,8 +559,6 @@ def analizar_dumpstate(lineas):
             "descarga_mah": None,
             "descarga_pantalla_on_mah": None,
             "descarga_pantalla_off_mah": None,
-            "tiempo_carga_restante": None,
-            "brillo": {},
             "refresco": {},
             "consumo_componentes": {},
             "consumo_apps": [],
@@ -607,7 +622,6 @@ def analizar_dumpstate(lineas):
             "anrs_logcat": [],
             "anr_archivos": [],
             "dropbox_crashes": {"system_server": 0, "system_app": 0, "watchdog": 0},
-            "dropbox_total_entradas": 0,
             "dmesg_incidentes": [],
             "reinicios": [],
             "reinicios_backup": [],
@@ -623,7 +637,6 @@ def analizar_dumpstate(lineas):
             "operador_actual": None,
             "red_actual": None,
             "rsrp_dbm": None,
-            "datos_movil_activos": None,
             "wifi_activo": None,
             "escaneo_siempre_activo": None,
             "wifi_datos_rx": None,
@@ -761,7 +774,7 @@ def analizar_dumpstate(lineas):
 
         # 1. PROPIEDADES DEL SISTEMA
         if seccion == "getprop":
-            if s.startswith("[") and "]: [" in s:
+            if s.startswith("[") and s.endswith("]") and "]: [" in s:
                 clave, valor = s[1:-1].split("]: [", 1)
                 disp = datos["dispositivo"]
                 seg = datos["seguridad"]
@@ -777,8 +790,6 @@ def analizar_dumpstate(lineas):
                     disp["hardware"] = valor
                 elif clave == "ro.build.version.release":
                     disp["android"] = valor
-                elif clave == "ro.build.version.sdk":
-                    disp["sdk"] = valor
                 elif clave == "ro.build.version.oneui":
                     disp["oneui"] = _formatear_oneui(valor)
                 elif clave == "ro.build.display.id":
@@ -788,8 +799,6 @@ def analizar_dumpstate(lineas):
                     seg["parche_seguridad"] = valor
                 elif clave == "gsm.operator.alpha" and valor:
                     disp["operador"] = valor
-                elif clave == "persist.sys.timezone":
-                    disp["zona_horaria"] = valor
                 elif clave == "ro.boot.verifiedbootstate":
                     seg["arranque_verificado"] = valor
                 elif clave == "ro.boot.flash.locked":
@@ -818,7 +827,6 @@ def analizar_dumpstate(lineas):
             m_up = re.search(r"\bup\s+(.+?),\s+\d+\s+users?,\s+load average:\s+(.+)$", s)
             if m_up:
                 datos["dispositivo"]["uptime_texto"] = m_up.group(1).strip()
-                datos["dispositivo"]["load_avg"] = m_up.group(2).strip()
             continue
 
         if seccion == "boot_stat":
@@ -849,17 +857,17 @@ def analizar_dumpstate(lineas):
         if seccion == "meminfo_proc":
             mem = datos["memoria"]
             if s.startswith("MemTotal:"):
-                mem["total_kb"] = int(s.split()[1])
+                mem["total_kb"] = _valor_int(s)
             elif s.startswith("MemFree:"):
-                mem["libre_kb"] = int(s.split()[1])
+                mem["libre_kb"] = _valor_int(s)
             elif s.startswith("MemAvailable:"):
-                mem["disponible_kb"] = int(s.split()[1])
+                mem["disponible_kb"] = _valor_int(s)
             elif s.startswith("Cached:"):
-                mem["cached_kb"] = int(s.split()[1])
+                mem["cached_kb"] = _valor_int(s)
             elif s.startswith("SwapTotal:"):
-                mem["swap_total_kb"] = int(s.split()[1])
+                mem["swap_total_kb"] = _valor_int(s)
             elif s.startswith("SwapFree:"):
-                mem["swap_libre_kb"] = int(s.split()[1])
+                mem["swap_libre_kb"] = _valor_int(s)
             continue
 
         if seccion == "svc_meminfo":
@@ -1019,29 +1027,24 @@ def analizar_dumpstate(lineas):
             elif s.startswith("Wireless powered: true"):
                 bat["fuente"] = "Inalámbrica"
             elif s.startswith("status:"):
-                bat["estado_codigo"] = int(s.split(":", 1)[1].strip())
+                bat["estado_codigo"] = _valor_int(s)
             elif s.startswith("health:"):
-                bat["salud_codigo"] = int(s.split(":", 1)[1].strip())
+                bat["salud_codigo"] = _valor_int(s)
             elif s.startswith("level:"):
-                bat["nivel"] = int(s.split(":", 1)[1].strip())
+                bat["nivel"] = _valor_int(s)
             elif s.startswith("voltage:"):
-                bat["voltaje_mv"] = int(s.split(":", 1)[1].strip())
+                bat["voltaje_mv"] = _valor_int(s)
             elif s.startswith("temperature:"):
-                temp_val = int(s.split(":", 1)[1].strip()) / 10.0
-                bat["temperatura_c"] = temp_val
-                _actualizar_temp_max(temp_val, "BAT")
-            elif s.startswith("technology:"):
-                bat["tecnologia"] = s.split(":", 1)[1].strip()
+                decimas = _valor_int(s)
+                if decimas is not None:
+                    bat["temperatura_c"] = decimas / 10.0
+                    _actualizar_temp_max(decimas / 10.0, "BAT")
             elif s.startswith("current now:"):
-                bat["corriente_ma"] = int(s.split(":", 1)[1].strip())
-            elif s.startswith("Adaptive Fast Charging Settings:"):
-                bat["carga_rapida"] = s.split(":", 1)[1].strip().lower() == "true"
-            elif s.startswith("Super Fast Charging Settings:"):
-                bat["carga_super_rapida"] = s.split(":", 1)[1].strip().lower() == "true"
+                bat["corriente_ma"] = _valor_int(s)
             elif s.startswith("mProtectBatteryMode:"):
-                bat["proteccion_modo"] = int(s.split(":", 1)[1].strip())
+                bat["proteccion_modo"] = _valor_int(s)
             elif s.startswith("mProtectionThreshold:"):
-                bat["proteccion_limite"] = int(s.split(":", 1)[1].strip())
+                bat["proteccion_limite"] = _valor_int(s)
             elif s.startswith("battery FirstUseDate:"):
                 m = re.search(r"\[(\d{4})(\d{2})(\d{2})\]", s)
                 if m:
@@ -1059,8 +1062,9 @@ def analizar_dumpstate(lineas):
         if seccion == "svc_ihealth":
             bat = datos["bateria"]
             if s.startswith("Full charge:") and bat["capacidad_diseno_mah"] is None:
-                val = int(s.split(":", 1)[1].strip())
-                bat["capacidad_diseno_mah"] = round(val / 1000)
+                val = _valor_int(s)
+                if val is not None:
+                    bat["capacidad_diseno_mah"] = round(val / 1000)
             elif "batteryCycleCount:" in s and bat["ciclos"] is None:
                 m = re.search(r"batteryCycleCount:\s*(\d+)", s)
                 if m and int(m.group(1)) > 0:
@@ -1348,17 +1352,12 @@ def analizar_dumpstate(lineas):
                 m = re.search(r"([\d.]+)\s*mAh", s)
                 if m:
                     bat["descarga_pantalla_off_mah"] = float(m.group(1))
-            elif s.startswith("Charge time remaining:"):
-                bat["tiempo_carga_restante"] = limpiar_duracion(s.split(":", 1)[1].strip())
             elif s.startswith("Connectivity changes:"):
-                conn["cambios_conectividad"] = int(s.split(":", 1)[1].strip())
+                conn["cambios_conectividad"] = _valor_int(s)
             elif s.startswith("Mobile active time:"):
                 conn["radio_activa_tiempo"] = limpiar_duracion(s.split(":", 1)[1].strip())
             elif s.startswith("Mobile active 5G time:"):
                 conn["tiempo_5g"] = limpiar_duracion(s.split(":", 1)[1].strip())
-            elif s == "Screen brightnesses:":
-                bstats_sub = "brightness"
-                continue
             elif s == "Screen refresh rate:":
                 bstats_sub = "refresh"
                 continue
@@ -1375,13 +1374,7 @@ def analizar_dumpstate(lineas):
                 bstats_sub = "wakelocks"
                 continue
 
-            if bstats_sub == "brightness":
-                m = re.match(r"^(dark|dim|medium|light|bright)\s+.*?\(([\d.]+)%\)", s)
-                if m:
-                    bat["brillo"][m.group(1)] = float(m.group(2))
-                elif s and not s.startswith(("dark", "dim", "medium", "light", "bright")):
-                    bstats_sub = None
-            elif bstats_sub == "refresh":
+            if bstats_sub == "refresh":
                 m = re.match(r"^(low|high)\s+(.+)$", s)
                 if m:
                     bat["refresco"][m.group(1)] = limpiar_duracion(m.group(2))
@@ -1536,7 +1529,7 @@ def analizar_dumpstate(lineas):
         if seccion == "svc_thermalservice":
             rt = datos["rendimiento_termico"]
             if s.startswith("Thermal Status:"):
-                rt["estado_termico"] = int(s.split(":", 1)[1].strip())
+                rt["estado_termico"] = _valor_int(s)
             elif s == "Cached temperatures:":
                 therm_sub = "cached"
             elif s == "Current temperatures from HAL:":
@@ -1613,8 +1606,6 @@ def analizar_dumpstate(lineas):
                         net = m_net.group(1)
                         ovr = m_net.group(2)
                         telephony_actual["red"] = ovr if ovr not in ("NONE", "null") else net
-                elif s.startswith("mIsDataEnabled="):
-                    telephony_actual["datos_activos"] = s.split("=", 1)[1].strip().lower() == "true"
             continue
 
         if seccion == "svc_adb":
@@ -1664,8 +1655,9 @@ def analizar_dumpstate(lineas):
                         and "Thermal status observer already started" not in msg
                     ):
                         low_msg = msg.lower()
-                        m_th_st = re.search(r"status\s*[=:]\s*([1-6])\b", low_msg)
-                        if "throttl" in low_msg or m_th_st:
+                        m_th_st = re.search(r"status\s*[=:]\s*(\d)\b", low_msg)
+                        # status=0 avisa que el throttling terminó, no es un evento nuevo
+                        if m_th_st.group(1) != "0" if m_th_st else "throttl" in low_msg:
                             ep_th = _parsear_fecha_str_wall_epoch(ts, ref_dt=bh_ref_dt)
                             if ep_th is not None and (ep_th - ultimo_throttle_log_epoch) >= 60.0:
                                 ultimo_throttle_log_epoch = ep_th
@@ -1773,7 +1765,7 @@ def analizar_dumpstate(lineas):
             continue
 
         if seccion == "anr_files":
-            if s and not s.startswith("total "):
+            if s.startswith("-"):  # solo archivos de `ls -l`, no "total" ni errores de permisos
                 datos["estabilidad"]["anr_archivos"].append(s)
             continue
 
@@ -1785,12 +1777,6 @@ def analizar_dumpstate(lineas):
             }[seccion]
             if re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+", s):
                 datos["estabilidad"]["dropbox_crashes"][clave] += 1
-            continue
-
-        if seccion == "svc_dropbox":
-            m_db = re.match(r"^Drop box contents:\s+(\d+)\s+entries", s)
-            if m_db:
-                datos["estabilidad"]["dropbox_total_entradas"] = int(m_db.group(1))
             continue
 
         if seccion == "dmesg":
@@ -1873,7 +1859,6 @@ def analizar_dumpstate(lineas):
         datos["conectividad"]["operador_actual"] = elegida.get("operador")
         datos["conectividad"]["red_actual"] = elegida.get("red")
         datos["conectividad"]["rsrp_dbm"] = elegida.get("rsrp_dbm")
-        datos["conectividad"]["datos_movil_activos"] = elegida.get("datos_activos")
 
     # Sensores térmicos: si HAL estuvo vacío, usar caché
     if not datos["rendimiento_termico"]["sensores"] and datos["rendimiento_termico"]["sensores_cache"]:
@@ -2277,6 +2262,29 @@ def diagnosticar(datos):
     """Evalúa todas las métricas, calcula puntuación /100 y genera hallazgos no técnicos."""
     puntos = 100
     hallazgos = []
+    est = datos["estabilidad"]
+    seg = datos["seguridad"]
+    conn = datos["conectividad"]
+    rt = datos["rendimiento_termico"]
+    alm = datos["almacenamiento"]
+
+    def _en_frase(nombre):
+        return nombre[0].lower() + nombre[1:]
+
+    def _faltan(origen, *claves):
+        return all(origen[k] is None for k in claves)
+
+    # Una sección sin datos se informa como pendiente, nunca como «bien»
+    sin_datos = {
+        "bateria": _faltan(datos["bateria"], "nivel", "salud_asoc_pct", "temperatura_c"),
+        "almacenamiento": _faltan(alm, "data_uso_pct", "ufs_vida_util") and not alm["ufs_errores"],
+        "memoria": _faltan(datos["memoria"], "total_kb", "estado_ram") and not datos["memoria"]["psi"],
+        "temperatura": rt["estado_termico"] is None and not rt["sensores"],
+        "estabilidad": not est["reinicios"] and not any(est["logcat_conteo"].values()),
+        "conectividad": _faltan(conn, "operador_actual", "wifi_activo", "radio_activa_pct")
+        and not conn["senal_distribucion"],
+        "seguridad": seg["arranque_verificado"] is None or seg["cifrado"] is None,
+    }
 
     def agregar(sev, cat, titulo, explicacion, recomendacion, detalle=""):
         hallazgos.append(
@@ -2292,7 +2300,6 @@ def diagnosticar(datos):
 
     # --- 1. Batería ---
     bat = datos["bateria"]
-    est = datos["estabilidad"]
     estado_bat = "bueno"
     asoc = bat["salud_asoc_pct"]
     temp_bat = bat["temperatura_c"]
@@ -2408,7 +2415,6 @@ def diagnosticar(datos):
         resumen_bat += f" Mayor consumo desde la última carga: {top_app['etiqueta']} ({top_app['mah']:.0f} mAh)."
 
     # --- 2. Almacenamiento y UFS ---
-    alm = datos["almacenamiento"]
     estado_alm = "bueno"
     uso_pct = alm["data_uso_pct"]
     ufs_lt = alm["ufs_vida_util"]
@@ -2505,7 +2511,7 @@ def diagnosticar(datos):
         if uso_pct is not None
         else "Información parcial de espacio."
     )
-    if ufs_lt is not None and ufs_err_total == 0:
+    if ufs_lt is not None and 1 <= ufs_lt < 6 and ufs_err_total == 0:
         resumen_alm += f" El chip UFS está en excelente estado (desgaste < {ufs_lt * 10}%, 0 errores)."
 
     # --- 3. Memoria RAM ---
@@ -2564,7 +2570,6 @@ def diagnosticar(datos):
     )
 
     # --- 4. Rendimiento y temperatura ---
-    rt = datos["rendimiento_termico"]
     estado_term_sec = "bueno"
     est_term = rt["estado_termico"]
     psi_cpu_60 = rt["psi_cpu"].get("some", {}).get("avg60", 0.0)
@@ -2600,7 +2605,8 @@ def diagnosticar(datos):
             "bien",
             "Temperatura",
             "Temperaturas normales sin limitación térmica",
-            "Todos los sensores de procesador, batería y carcasa están en rangos frescos y seguros.",
+            "Al generar el informe, el sistema no estaba limitando el rendimiento por calor. "
+            "Los picos anteriores figuran en la línea de tiempo.",
             "Ninguna acción necesaria.",
             sensores_txt,
         )
@@ -2620,7 +2626,7 @@ def diagnosticar(datos):
 
     sens_ap = next((s["valor_c"] for s in rt["sensores"] if s["nombre"] == "AP"), None)
     sens_skin = next((s["valor_c"] for s in rt["sensores"] if s["nombre"] == "SKIN"), None)
-    resumen_term = f"Estado térmico: {ESTADO_TERMICO.get(est_term, 'Normal')}."
+    resumen_term = f"Estado térmico: {ESTADO_TERMICO.get(est_term, 'N/D')}."
     if sens_ap is not None and sens_skin is not None:
         resumen_term += f" Procesador a {sens_ap:.1f} °C y carcasa a {sens_skin:.1f} °C."
     if rt.get("temperatura_max_c") is not None:
@@ -2633,7 +2639,7 @@ def diagnosticar(datos):
     estado_est_sec = "optimo"
     reinicios_anormales = [r for r in est["reinicios"] if r["categoria"] == "anormal"]
     dropbox_crit = est["dropbox_crashes"]["system_server"] + est["dropbox_crashes"]["watchdog"]
-    total_anr = len(est["anrs_logcat"]) + len(est["anr_archivos"])
+    anr_total = total_anr(est)
 
     if reinicios_anormales:
         puntos -= 20
@@ -2646,14 +2652,22 @@ def diagnosticar(datos):
             "Actualiza el software del teléfono y vigila si se repite.",
             "; ".join(f"{r['fecha']} {r['motivo']}" for r in reinicios_anormales[:3]),
         )
-    else:
+    elif est["reinicios"]:
         agregar(
             "bien",
             "Estabilidad",
             "Sin reinicios por fallos de sistema",
-            "Todos los reinicios recientes fueron pedidos por ti o por actualizaciones oficiales del sistema.",
+            "Ningún reinicio del historial se debe a un fallo interno del sistema o del hardware.",
             "Ninguna acción necesaria.",
             f"{len(est['reinicios'])} eventos en historial de reinicios",
+        )
+    elif not sin_datos["estabilidad"]:
+        agregar(
+            "sin_datos",
+            "Estabilidad",
+            "Historial de reinicios no disponible",
+            "El informe no trae el registro de apagados, así que no se puede descartar un reinicio por fallo.",
+            "Si el teléfono se reinicia solo, anota la fecha y genera un informe apenas ocurra.",
         )
 
     if dropbox_crit > 0 or est["dmesg_incidentes"]:
@@ -2668,14 +2682,14 @@ def diagnosticar(datos):
             f"dropbox_crit={dropbox_crit}, dmesg={len(est['dmesg_incidentes'])}",
         )
 
-    if total_anr > 0:
+    if anr_total > 0:
         puntos -= 6
         if estado_est_sec != "critico":
             estado_est_sec = "atencion"
         agregar(
             "atencion",
             "Estabilidad",
-            f"{total_anr} bloqueo(s) temporal(es) de pantalla (ANR)",
+            f"{anr_total} bloqueo(s) temporal(es) de pantalla (ANR)",
             "Alguna aplicación dejó de responder momentáneamente.",
             "Actualiza las apps afectadas desde Google Play Store.",
             ", ".join(a["proceso"] for a in est["anrs_logcat"][:3]),
@@ -2717,8 +2731,8 @@ def diagnosticar(datos):
     total_crashes = len(est["crashes_java"]) + len(est["crashes_nativos"])
     resumen_est = (
         "0 reinicios por fallo y 0 bloqueos (ANR). "
-        if not reinicios_anormales and total_anr == 0
-        else f"{len(reinicios_anormales)} reinicios anormales y {total_anr} bloqueos ANR. "
+        if not reinicios_anormales and anr_total == 0
+        else f"{len(reinicios_anormales)} reinicios anormales y {anr_total} bloqueos ANR. "
     )
     if total_crashes == 0:
         resumen_est += "Sin cierres inesperados de apps o servicios."
@@ -2726,7 +2740,6 @@ def diagnosticar(datos):
         resumen_est += f"Se registraron {total_crashes} cierres puntuales en los logs recientes (ya recuperados)."
 
     # --- 6. Conectividad ---
-    conn = datos["conectividad"]
     estado_conn_sec = "bueno"
     pobre_pct = conn["senal_distribucion"].get("poor", 0.0) + conn["senal_distribucion"].get("very poor", 0.0)
     t_bat_seg = bat.get("tiempo_en_bateria_seg")
@@ -2793,12 +2806,12 @@ def diagnosticar(datos):
         resumen_conn += "."
 
     # --- 7. Seguridad ---
-    seg = datos["seguridad"]
     estado_seg_sec = "optimo"
     if (
         (seg["arranque_verificado"] and seg["arranque_verificado"] != "green")
         or seg["bootloader_bloqueado"] is False
         or seg["cifrado"] is False
+        or seg["knox_intacto"] is False
     ):
         puntos -= 15
         estado_seg_sec = "critico"
@@ -2806,16 +2819,18 @@ def diagnosticar(datos):
             "critico",
             "Seguridad",
             "Integridad del sistema modificada o sin cifrado",
-            "El arranque verificado, el bloqueo del bootloader o el cifrado no están en estado estándar.",
+            "El arranque verificado, el bloqueo del bootloader, el cifrado o Knox no están en estado estándar.",
             "Ten precaución con apps bancarias o de trabajo; revisa si el equipo fue rooteado o desbloqueado.",
-            f"verifiedboot={seg['arranque_verificado']}, locked={seg['bootloader_bloqueado']}, encrypted={seg['cifrado']}",
+            f"verifiedboot={seg['arranque_verificado']}, locked={seg['bootloader_bloqueado']}, encrypted={seg['cifrado']}, knox_intacto={seg['knox_intacto']}",
         )
-    else:
+    elif not sin_datos["seguridad"]:
         agregar(
             "bien",
             "Seguridad",
             "Sistema intacto, cifrado y sin modificaciones",
-            "El sistema operativo es oficial, tus datos están cifrados y las protecciones de fábrica (incluyendo Knox) están intactas.",
+            "El sistema operativo es oficial, tus datos están cifrados y las protecciones de fábrica"
+            + (" (incluyendo Knox)" if seg["knox_intacto"] else "")
+            + " están intactas.",
             "Ninguna acción necesaria.",
             f"verifiedboot={seg['arranque_verificado']}, knox_intacto={seg['knox_intacto']}, cifrado={seg['cifrado']}",
         )
@@ -2862,8 +2877,31 @@ def diagnosticar(datos):
 
     resumen_seg = (
         f"Parche de seguridad {seg['parche_seguridad'] or 'N/D'}, cifrado de archivos "
-        f"{'activo' if seg['cifrado'] else 'inactivo'}, arranque verificado ({seg['arranque_verificado'] or 'N/D'})."
+        f"{'N/D' if seg['cifrado'] is None else 'activo' if seg['cifrado'] else 'inactivo'}, arranque verificado ({seg['arranque_verificado'] or 'N/D'})."
     )
+
+    secciones = {
+        "bateria": {"estado": estado_bat, "resumen": resumen_bat},
+        "almacenamiento": {"estado": estado_alm, "resumen": resumen_alm},
+        "memoria": {"estado": estado_ram_sec, "resumen": resumen_ram},
+        "temperatura": {"estado": estado_term_sec, "resumen": resumen_term},
+        "estabilidad": {"estado": estado_est_sec, "resumen": resumen_est},
+        "conectividad": {"estado": estado_conn_sec, "resumen": resumen_conn},
+        "seguridad": {"estado": estado_seg_sec, "resumen": resumen_seg},
+    }
+    incompletas = []
+    for clave, falta in sin_datos.items():
+        # Un problema detectado manda sobre la falta de datos
+        if falta and secciones[clave]["estado"] not in ("atencion", "critico"):
+            secciones[clave] = {"estado": "sin_datos", "resumen": "El informe no trae datos de esta sección."}
+            incompletas.append(NOMBRES_SECCION[clave])
+            agregar(
+                "sin_datos",
+                NOMBRES_SECCION[clave],
+                f"Sin datos de {_en_frase(NOMBRES_SECCION[clave])}",
+                "El informe no trae esta información, así que no se puede afirmar que esté bien.",
+                "Genera el informe de nuevo y espera a que termine antes de copiarlo.",
+            )
 
     puntuacion = max(0, min(100, puntos))
     hay_critico = any(h["severidad"] == "critico" for h in hallazgos)
@@ -2877,12 +2915,19 @@ def diagnosticar(datos):
         veredicto = "Buen estado con observaciones"
         nivel_global = "atencion"
         frase_global = "El teléfono funciona bien en general, aunque hay algunos detalles que puedes mejorar."
+    elif incompletas:
+        veredicto = "Informe incompleto"
+        nivel_global = "atencion"
+        frase_global = "No se detectaron problemas en los datos disponibles."
     else:
         veredicto = "Buen estado"
         nivel_global = "bien"
         frase_global = "Tu teléfono está sano, estable y sin problemas graves."
 
-    orden_sev = {"critico": 0, "atencion": 1, "bien": 2}
+    if incompletas:
+        frase_global += f" Faltan datos de: {', '.join(_en_frase(n) for n in incompletas)}; la puntuación no los considera."
+
+    orden_sev = {"critico": 0, "atencion": 1, "sin_datos": 2, "bien": 3}
     hallazgos.sort(key=lambda h: orden_sev[h["severidad"]])
 
     return {
@@ -2891,13 +2936,5 @@ def diagnosticar(datos):
         "nivel_global": nivel_global,
         "frase_global": frase_global,
         "hallazgos": hallazgos,
-        "secciones": {
-            "bateria": {"estado": estado_bat, "resumen": resumen_bat},
-            "almacenamiento": {"estado": estado_alm, "resumen": resumen_alm},
-            "memoria": {"estado": estado_ram_sec, "resumen": resumen_ram},
-            "temperatura": {"estado": estado_term_sec, "resumen": resumen_term},
-            "estabilidad": {"estado": estado_est_sec, "resumen": resumen_est},
-            "conectividad": {"estado": estado_conn_sec, "resumen": resumen_conn},
-            "seguridad": {"estado": estado_seg_sec, "resumen": resumen_seg},
-        },
+        "secciones": secciones,
     }

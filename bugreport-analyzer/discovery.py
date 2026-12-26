@@ -6,6 +6,10 @@ import subprocess
 import zipfile
 
 
+class InformeInvalido(ValueError):
+    """El archivo indicado no es un informe de errores utilizable."""
+
+
 # Carpetas internas de bugreport que nunca contienen el dumpstate principal
 CARPETAS_IGNORADAS = {
     "fs",
@@ -347,10 +351,10 @@ def extraer_zip_seguro(ruta_zip, destino):
         for info in zf.infolist():
             nombre = info.filename
             if os.path.isabs(nombre):
-                raise ValueError(f"Entrada ZIP insegura (ruta absoluta): {nombre}")
+                raise InformeInvalido(f"Entrada ZIP insegura (ruta absoluta): {nombre}")
             objetivo = (destino_res / nombre).resolve()
             if objetivo != destino_res and destino_res not in objetivo.parents:
-                raise ValueError(f"Entrada ZIP insegura fuera del destino (Zip-Slip): {nombre}")
+                raise InformeInvalido(f"Entrada ZIP insegura fuera del destino (Zip-Slip): {nombre}")
         zf.extractall(destino_res)
 
 
@@ -394,15 +398,22 @@ def _verificar_dispositivo_adb():
         raise RuntimeError(
             "No hay ningún dispositivo Android conectado por ADB. Activa Depuración USB y conéctalo."
         )
-    return conectados[0]
+    if len(conectados) > 1 and not os.environ.get("ANDROID_SERIAL"):
+        raise RuntimeError(
+            f"Hay {len(conectados)} dispositivos conectados. Desconecta los demás "
+            "o elige uno con la variable ANDROID_SERIAL."
+        )
 
 
 def capturar_bugreport_adb(carpeta_report, fecha_iso=None):
     """Captura un bugreport vía ADB en report/<YYYY-MM-DD>/, lo descomprime y borra el .zip temporal."""
-    _verificar_dispositivo_adb()
-
     fecha_dir = fecha_iso or datetime.now().strftime("%Y-%m-%d")
     carpeta_destino = Path(carpeta_report) / fecha_dir
+    if localizar_archivo_principal(carpeta_destino) is not None:
+        raise FileExistsError(
+            f"Ya hay un informe en {carpeta_destino}. Muévelo o renombra la carpeta para no sobrescribirlo."
+        )
+    _verificar_dispositivo_adb()
     carpeta_destino.mkdir(parents=True, exist_ok=True)
 
     zip_temporal = carpeta_destino / f"bugreport-{fecha_dir}.zip"
@@ -420,24 +431,12 @@ def capturar_bugreport_adb(carpeta_report, fecha_iso=None):
             zip_temporal.unlink()
         raise RuntimeError(f"Falló 'adb bugreport': {detalle or proc.returncode}")
 
-    archivo_zip = zip_temporal if zip_temporal.is_file() else None
-    if archivo_zip is None:
-        zips_encontrados = sorted(
-            carpeta_destino.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True
-        )
-        if zips_encontrados:
-            archivo_zip = zips_encontrados[0]
-
-    if archivo_zip is None:
-        if localizar_archivo_principal(carpeta_destino) is not None:
-            return carpeta_destino
+    if not zip_temporal.is_file():
         raise RuntimeError(f"'adb bugreport' terminó sin generar archivo .zip en {carpeta_destino}")
 
-    try:
-        extraer_zip_seguro(archivo_zip, carpeta_destino)
-    finally:
-        if archivo_zip.exists():
-            archivo_zip.unlink()
+    # El .zip se borra solo si la extracción terminó: si falla, la captura no se pierde
+    extraer_zip_seguro(zip_temporal, carpeta_destino)
+    zip_temporal.unlink()
 
     if localizar_archivo_principal(carpeta_destino) is None:
         raise FileNotFoundError(

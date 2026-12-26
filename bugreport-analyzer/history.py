@@ -2,10 +2,11 @@ from datetime import datetime
 import json
 from pathlib import Path
 
-from parser import nombre_amigable, sanitizar_texto
+from dumpstate_parser import nombre_amigable, sanitizar_texto, total_anr
 
 
-SCHEMA_VERSION = 1
+# Subir al cambiar cómo se calcula una métrica: los resúmenes guardados se regeneran solos
+SCHEMA_VERSION = 2
 
 
 def _contar_anr_crashes_por_app(est):
@@ -90,7 +91,6 @@ def construir_metrics_summary(datos, diag, fecha_iso=None, carpeta_nombre=None):
         for c in rt.get("top_cpu", [])[:5]
     ]
 
-    anr_total = len(est.get("anrs_logcat", [])) + len(est.get("anr_archivos", []))
     dropbox_crit = est.get("dropbox_crashes", {}).get("system_server", 0) + est.get(
         "dropbox_crashes", {}
     ).get("watchdog", 0)
@@ -163,7 +163,7 @@ def construir_metrics_summary(datos, diag, fecha_iso=None, carpeta_nombre=None):
             "kernel_panics": panics_dmesg + panics_reset,
             "dmesg_incidentes": len(est.get("dmesg_incidentes", [])),
             "dropbox_criticos": dropbox_crit,
-            "anr_total": anr_total,
+            "anr_total": total_anr(est),
             "crashes_java_total": len(est.get("crashes_java", [])),
             "crashes_nativos_total": len(est.get("crashes_nativos", [])),
             "anr_crashes_por_app": _contar_anr_crashes_por_app(est),
@@ -180,28 +180,17 @@ def guardar_metrics_summary(summary, ruta):
 
 
 def cargar_metrics_summary(ruta):
-    """Lee un metrics_summary.json válido o retorna None si no existe o está corrupto."""
+    """Lee un metrics_summary.json válido o retorna None si no existe, está corrupto o es de otra versión."""
     ruta_p = Path(ruta)
     if not ruta_p.is_file():
         return None
     try:
         data = json.loads(ruta_p.read_text(encoding="utf-8", errors="replace"))
-        if isinstance(data, dict) and "puntuacion_general" in data:
+        if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION:
             return data
     except (OSError, json.JSONDecodeError):
         return None
     return None
-
-
-def cargar_historial_summaries(reportes_fecha):
-    """Carga todos los metrics_summary.json existentes ordenados cronológicamente."""
-    historial = []
-    for rep in reportes_fecha:
-        summary = cargar_metrics_summary(rep["ruta_summary"])
-        if summary is not None:
-            historial.append(summary)
-    historial.sort(key=lambda s: (s.get("fecha_reporte") or "", s.get("carpeta_reporte") or ""))
-    return historial
 
 
 def _delta_metrica(actual_val, anterior_val, direccion_buena="mayor", tolerancia=0.0, redondeo=1):

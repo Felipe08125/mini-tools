@@ -1,6 +1,7 @@
 import argparse
 from pathlib import Path
 import sys
+import zipfile
 
 
 DIR_SCRIPT = Path(__file__).resolve().parent
@@ -8,40 +9,27 @@ if str(DIR_SCRIPT) not in sys.path:
     sys.path.insert(0, str(DIR_SCRIPT))
 
 from discovery import (  # noqa: E402
+    InformeInvalido,
     abrir_dumpstate,
     buscar_reporte_por_fecha,
     capturar_bugreport_adb,
     detectar_carpeta_fecha_de_ruta,
-    es_carpeta_bugreport,
-    extraer_zip_seguro,
     listar_reportes_por_fecha,
-    localizar_archivo_principal,
-    parsear_fecha_carpeta,
     resolver_carpeta_report,
     resolver_fuente,
 )
 from history import (  # noqa: E402
-    cargar_historial_summaries,
     cargar_metrics_summary,
     comparar_reportes,
     construir_metrics_summary,
     guardar_metrics_summary,
 )
 from html_report import generar_html  # noqa: E402
-from parser import (  # noqa: E402
-    ESTADO_BATERIA,
+from dumpstate_parser import (  # noqa: E402
     ESTADO_TERMICO,
-    SALUD_BATERIA,
     analizar_dumpstate,
     diagnosticar,
-    duracion_a_segundos,
-    formatear_bytes,
     formatear_kb,
-    limpiar_duracion,
-    nombre_amigable,
-    parsear_uid_android,
-    resolver_uid,
-    sanitizar_texto,
 )
 
 
@@ -113,7 +101,7 @@ def imprimir_resumen_consola(datos, diag, ruta_html, diff=None):
     anormales = sum(1 for r in est["reinicios"] if r["categoria"] == "anormal")
     crashes = len(est["crashes_java"]) + len(est["crashes_nativos"])
     print(f"  🛡️  Estabilidad:    {anormales} reinicios anormales · {crashes} cierres puntuales en log")
-    print(f"  🔒 Seguridad:      Arranque {seg['arranque_verificado'] or 'N/D'} · Cifrado {'sí' if seg['cifrado'] else 'no'}")
+    print(f"  🔒 Seguridad:      Arranque {seg['arranque_verificado'] or 'N/D'} · Cifrado {'N/D' if seg['cifrado'] is None else 'sí' if seg['cifrado'] else 'no'}")
 
     if diff:
         print(f"\n📈 EVOLUCIÓN VS. {diff['fecha_anterior']}:")
@@ -143,6 +131,12 @@ def imprimir_resumen_consola(datos, diag, ruta_html, diff=None):
             print(f"  • [{h['categoria']}] {h['titulo']}")
             print(f"    ↳ {h['explicacion']}")
             print(f"    ✔ Qué hacer: {h['recomendacion']}")
+
+    pendientes = [h for h in diag["hallazgos"] if h["severidad"] == "sin_datos"]
+    if pendientes:
+        print("\n⚪ SIN DATOS (no se pudo revisar):")
+        for h in pendientes:
+            print(f"  • [{h['categoria']}] {h['titulo']}")
 
     if bien:
         print("\n🟢 LO QUE ESTÁ BIEN:")
@@ -196,30 +190,48 @@ def _imprimir_comparativa_diff(diff, ruta_html=None):
     print("=" * 66)
 
 
-def _analizar_reporte_fecha(rep, carpeta_report, ruta_html_custom=None, reporte_anterior_override=None):
-    """Analiza un reporte de fecha en report/, guarda metrics_summary.json e HTML con diff automático."""
-    with abrir_dumpstate(rep["carpeta"]) as (origen_nombre, lineas):
-        print(f"Analizando informe ({rep['fecha_iso']}): {origen_nombre} ...")
+def _leer_informe(fuente):
+    """Analiza y diagnostica una fuente; rechaza archivos que no son un informe de errores."""
+    with abrir_dumpstate(fuente) as (origen_nombre, lineas):
+        print(f"Analizando informe: {origen_nombre} ...")
         datos = analizar_dumpstate(lineas)
-
     diag = diagnosticar(datos)
+    if all(s["estado"] == "sin_datos" for s in diag["secciones"].values()):
+        raise InformeInvalido(f"No parece un informe de errores de Android (vacío o dañado): {origen_nombre}")
+    return datos, diag
+
+
+def _resumir_y_guardar(rep, datos, diag):
     summary = construir_metrics_summary(
         datos, diag, fecha_iso=rep["fecha_iso"], carpeta_nombre=rep["carpeta_nombre"]
     )
     guardar_metrics_summary(summary, rep["ruta_summary"])
+    return summary
 
-    reportes = listar_reportes_por_fecha(carpeta_report)
+
+def _asegurar_summary_de_reporte(rep):
+    """Devuelve el metrics_summary.json de un reporte, generándolo si falta o es de otra versión."""
+    return cargar_metrics_summary(rep["ruta_summary"]) or _resumir_y_guardar(rep, *_leer_informe(rep["carpeta"]))
+
+
+def _analizar_reporte_fecha(rep, carpeta_report, ruta_html_custom=None, reporte_anterior_override=None):
+    """Analiza un reporte de fecha en report/, guarda metrics_summary.json e HTML con diff automático."""
+    datos, diag = _leer_informe(rep["carpeta"])
+    summary = _resumir_y_guardar(rep, datos, diag)
+
+    historial = []
     summary_prev = None
+    for item in listar_reportes_por_fecha(carpeta_report):
+        if item["carpeta"] == rep["carpeta"]:
+            summary_prev = historial[-1] if historial else None
+        try:
+            historial.append(_asegurar_summary_de_reporte(item))
+        except (InformeInvalido, OSError) as exc:
+            print(f"Aviso: se omite {item['fecha_iso']} del historial. {exc}")
     if reporte_anterior_override is not None:
         summary_prev = _asegurar_summary_de_reporte(reporte_anterior_override)
-    else:
-        for idx, item in enumerate(reportes):
-            if item["carpeta"] == rep["carpeta"] and idx > 0:
-                summary_prev = _asegurar_summary_de_reporte(reportes[idx - 1])
-                break
 
     diff = comparar_reportes(summary, summary_prev) if summary_prev else None
-    historial = cargar_historial_summaries(reportes)
 
     ruta_html = (
         Path(ruta_html_custom).expanduser().resolve()
@@ -229,22 +241,6 @@ def _analizar_reporte_fecha(rep, carpeta_report, ruta_html_custom=None, reporte_
     ruta_html.parent.mkdir(parents=True, exist_ok=True)
     ruta_html.write_text(generar_html(datos, diag, diff=diff, historial=historial), encoding="utf-8")
     return datos, diag, summary, diff, ruta_html
-
-
-def _asegurar_summary_de_reporte(rep):
-    """Devuelve el metrics_summary.json de un reporte, generándolo por streaming si aún no existe."""
-    summary = cargar_metrics_summary(rep["ruta_summary"])
-    if summary is not None:
-        return summary
-    with abrir_dumpstate(rep["carpeta"]) as (origen_nombre, lineas):
-        print(f"Generando caché de métricas ({rep['fecha_iso']}): {origen_nombre} ...")
-        datos = analizar_dumpstate(lineas)
-    diag = diagnosticar(datos)
-    summary = construir_metrics_summary(
-        datos, diag, fecha_iso=rep["fecha_iso"], carpeta_nombre=rep["carpeta_nombre"]
-    )
-    guardar_metrics_summary(summary, rep["ruta_summary"])
-    return summary
 
 
 def main(argv=None):
@@ -286,8 +282,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     modos_exclusivos = sum(bool(x) for x in (args.date, args.all, args.diff, args.adb, args.ruta))
-    if modos_exclusivos > 1 and (args.all or args.diff or args.adb):
-        parser.error("Los flags --all, --diff y --adb son mutuamente excluyentes y no admiten otra ruta o --date.")
+    if modos_exclusivos > 1:
+        parser.error("Usa solo uno a la vez: ruta, --date, --all, --diff o --adb.")
+    if args.all and args.salida:
+        parser.error("--all guarda cada informe en su carpeta; no admite -o/--salida.")
 
     if args.adb:
         carpeta_report = resolver_carpeta_report(DIR_SCRIPT) or (DIR_SCRIPT / "report")
@@ -310,18 +308,26 @@ def main(argv=None):
         if not reportes:
             raise FileNotFoundError(f"No hay carpetas de fecha con bugreports válidos en {carpeta_report}")
 
+        # Se decide antes de procesar: analizar un informe actualiza los resúmenes de los demás
+        listos = {
+            rep["carpeta"]
+            for rep in reportes
+            if cargar_metrics_summary(rep["ruta_summary"]) and rep["ruta_html"].is_file()
+        }
         procesados = 0
-        omitidos = 0
         for rep in reportes:
-            if rep["ruta_summary"].is_file() and rep["ruta_html"].is_file():
-                omitidos += 1
+            if rep["carpeta"] in listos:
                 print(f"Saltando {rep['fecha_iso']} ({rep['carpeta_nombre']}): análisis ya existente.")
                 continue
-            datos, diag, _, diff, ruta_html = _analizar_reporte_fecha(rep, carpeta_report)
+            try:
+                datos, diag, _, diff, ruta_html = _analizar_reporte_fecha(rep, carpeta_report)
+            except (InformeInvalido, OSError) as exc:
+                print(f"Aviso: se omite {rep['fecha_iso']}. {exc}")
+                continue
             imprimir_resumen_consola(datos, diag, ruta_html, diff=diff)
             procesados += 1
 
-        print(f"\nLote --all completado: {procesados} analizado(s), {omitidos} ya tenían análisis.")
+        print(f"\nLote --all completado: {procesados} analizado(s), {len(listos)} ya tenían análisis.")
         return 0
 
     if args.diff:
@@ -330,11 +336,16 @@ def main(argv=None):
             raise FileNotFoundError("No se encontró la carpeta 'report/' para comparar con --diff.")
         rep1 = buscar_reporte_por_fecha(carpeta_report, args.diff[0])
         rep2 = buscar_reporte_por_fecha(carpeta_report, args.diff[1])
-        summary1 = _asegurar_summary_de_reporte(rep1)
-        datos, diag, summary2, diff, ruta_html = _analizar_reporte_fecha(
+        if rep1["carpeta"] == rep2["carpeta"]:
+            parser.error("--diff necesita dos fechas distintas.")
+        if rep1["fecha"] > rep2["fecha"]:
+            rep1, rep2 = rep2, rep1
+        # Archivo propio: el informe principal compara siempre con la fecha inmediatamente anterior
+        ruta_diff = rep2["ruta_html"].with_name(f"informe_diagnostico_vs_{rep1['fecha_iso']}.html")
+        _, _, _, diff, ruta_html = _analizar_reporte_fecha(
             rep2,
             carpeta_report,
-            ruta_html_custom=args.salida,
+            ruta_html_custom=args.salida or ruta_diff,
             reporte_anterior_override=rep1,
         )
         _imprimir_comparativa_diff(diff, ruta_html=ruta_html)
@@ -364,11 +375,7 @@ def main(argv=None):
         return 0
 
     # Ruta externa arbitraria (.zip, dumpstate.txt o carpeta fuera de report/)
-    with abrir_dumpstate(fuente) as (origen_nombre, lineas):
-        print(f"Analizando informe: {origen_nombre} ...")
-        datos = analizar_dumpstate(lineas)
-
-    diag = diagnosticar(datos)
+    datos, diag = _leer_informe(fuente)
     ruta_html = (
         Path(args.salida).expanduser().resolve()
         if args.salida
@@ -381,5 +388,16 @@ def main(argv=None):
     return 0
 
 
+def ejecutar(argv=None):
+    """Punto de entrada: muestra los errores esperables en una línea, sin traza de Python."""
+    try:
+        return main(argv)
+    except zipfile.BadZipFile as exc:
+        print(f"Error: el .zip está dañado o incompleto ({exc}).", file=sys.stderr)
+    except (InformeInvalido, OSError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+    return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(ejecutar())

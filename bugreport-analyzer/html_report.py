@@ -1,6 +1,8 @@
 import html
 import json
 
+from dumpstate_parser import formatear_bytes, formatear_kb, total_anr
+
 
 ETIQUETAS_ESTADO = {
     "optimo": ("✓ Óptimo", "ok"),
@@ -8,6 +10,7 @@ ETIQUETAS_ESTADO = {
     "bien": ("✓ Bien", "ok"),
     "atencion": ("! Atención", "warn"),
     "critico": ("✕ Crítico", "bad"),
+    "sin_datos": ("? Sin datos", "neutral"),
 }
 
 TRADUCCION_COMPONENTES = {
@@ -60,26 +63,12 @@ def _esc(valor):
 
 def _json_para_script(obj):
     """Serializa JSON de forma segura para incrustar dentro de un bloque <script>."""
-    return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+    return json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c")
 
 
-def _fmt_bytes(num_bytes):
-    if num_bytes is None:
-        return "N/D"
-    valor = float(num_bytes)
-    for unidad in ("B", "KB", "MB", "GB", "TB"):
-        if abs(valor) < 1024.0 or unidad == "TB":
-            if unidad in ("B", "KB"):
-                return f"{valor:.0f} {unidad}"
-            return f"{valor:.2f} {unidad}"
-        valor /= 1024.0
-    return f"{num_bytes} B"
-
-
-def _fmt_kb(kb):
-    if kb is None:
-        return "N/D"
-    return _fmt_bytes(kb * 1024)
+def _si_no(valor, si, no):
+    """Traduce un booleano; None (sin dato) nunca se muestra como «no»."""
+    return "N/D" if valor is None else (si if valor else no)
 
 
 def _badge(estado, etiqueta_custom=None):
@@ -129,7 +118,7 @@ def _tarjeta_metrica(titulo, valor, subtexto="", badge_html=""):
 
 
 def _tabla(headers, filas_html):
-    ths = "".join(f"<th>{_esc(h)}</th>" for h in headers)
+    ths = "".join(f'<th scope="col">{_esc(h)}</th>' for h in headers)
     if not filas_html:
         tbody = f'<tr><td colspan="{len(headers)}" class="muted">Sin registros en esta sección.</td></tr>'
     else:
@@ -299,11 +288,12 @@ def _seccion_evolucion(diff, historial=None):
                 _trend_badge(m["psi_memory_full_avg60"], "%"),
             ),
             _tarjeta_metrica(
-                "Cierres / ANR",
-                f"{(m['crashes_total']['actual'] or 0) + (m['anr_total']['actual'] or 0)}",
-                f"Antes: {(m['crashes_total']['anterior'] or 0) + (m['anr_total']['anterior'] or 0)} "
-                f"(Reinicios anormales: {m['reinicios_anormales']['actual']})",
-                _trend_badge(m["crashes_total"], " crashes", entero=True),
+                "Cierres de apps",
+                fmt_val(m["crashes_total"]["actual"]),
+                f"Antes: {fmt_val(m['crashes_total']['anterior'])} · "
+                f"ANR: {m['anr_total']['anterior']} → {m['anr_total']['actual']} · "
+                f"Reinicios por fallo: {m['reinicios_anormales']['actual']}",
+                _trend_badge(m["crashes_total"], entero=True),
             ),
         ]
     )
@@ -518,7 +508,7 @@ def _seccion_linea_tiempo(linea_tiempo):
       var tdSev = document.createElement("td");
       var spanB = document.createElement("span");
       spanB.className = "badge " + (ev.severidad === "critico" ? "badge-bad" : (ev.severidad === "atencion" ? "badge-warn" : "badge-neutral"));
-      spanB.textContent = ev.severidad;
+      spanB.textContent = { critico: "Crítico", atencion: "Atención", info: "Info" }[ev.severidad] || ev.severidad;
       tdSev.appendChild(spanB);
       var tdCat = document.createElement("td");
       tdCat.textContent = catLabel(ev.categoria);
@@ -706,8 +696,9 @@ def _seccion_linea_tiempo(linea_tiempo):
 
   function updateButtons(nodeList, attr, currentVal) {
     nodeList.forEach(function(btn) {
-      if (btn.getAttribute(attr) === currentVal) btn.classList.add("active");
-      else btn.classList.remove("active");
+      var activo = btn.getAttribute(attr) === currentVal;
+      btn.classList.toggle("active", activo);
+      btn.setAttribute("aria-pressed", String(activo));
     });
   }
 
@@ -739,6 +730,9 @@ def _seccion_linea_tiempo(linea_tiempo):
     });
   });
 
+  updateButtons(sevButtons, "data-tl-sev", sevFilter);
+  updateButtons(catButtons, "data-tl-cat", catFilter);
+  updateButtons(scopeButtons, "data-tl-scope", scopeFilter);
   render();
 })();
 """
@@ -776,7 +770,7 @@ def _seccion_linea_tiempo(linea_tiempo):
         f'<label><input type="checkbox" data-tl-series="volt_mv" checked> <i class="dot" style="background:#0d9488"></i> Voltaje (mV)</label>'
         f'<label><input type="checkbox" data-tl-series="nivel"> <i class="dot" style="background:#2563eb"></i> Nivel (%)</label>'
         f"</div>"
-        f'<div id="tl-hover-info" class="tl-hover">Pasa el cursor sobre la gráfica o sobre un marcador de evento para inspeccionar ese instante.</div>'
+        f'<div id="tl-hover-info" class="tl-hover">Toca la gráfica o pasa el cursor sobre ella o sobre un marcador de evento para inspeccionar ese instante.</div>'
         f'<div class="svg-scroll">{fallback_svg}</div>'
         f'<div class="table-wrap" style="margin-top:12px;"><table>'
         f"<thead><tr><th>Fecha y hora</th><th>Severidad</th><th>Categoría</th><th>Evento</th></tr></thead>"
@@ -801,7 +795,7 @@ def _seccion_bateria(bat, sec_info):
     prot_txt = (
         f"Activa (máx. {bat['proteccion_limite']}%)"
         if bat["proteccion_modo"] == 1 and bat["proteccion_limite"]
-        else "Estándar (100%)"
+        else _si_no(bat["proteccion_modo"], "Estándar (100%)", "Estándar (100%)")
     )
 
     cards = "".join(
@@ -897,9 +891,9 @@ def _seccion_almacenamiento(alm, sec_info):
             _tarjeta_metrica(
                 "Espacio ocupado",
                 f"{uso_pct}%" if uso_pct is not None else "N/D",
-                f"{_fmt_kb(alm['data_usado_kb'])} de {_fmt_kb(alm['data_total_kb'])}",
+                f"{formatear_kb(alm['data_usado_kb'])} de {formatear_kb(alm['data_total_kb'])}",
             ),
-            _tarjeta_metrica("Espacio libre", _fmt_kb(alm["data_libre_kb"]), "Disponible en /data"),
+            _tarjeta_metrica("Espacio libre", formatear_kb(alm["data_libre_kb"]), "Disponible en /data"),
             _tarjeta_metrica(
                 "Salud del chip UFS",
                 ufs_vida,
@@ -919,17 +913,17 @@ def _seccion_almacenamiento(alm, sec_info):
         )
 
     filas_cat = [
-        f"<td>{_esc(TRADUCCION_CATEGORIAS_ESPACIO.get(k, k))}</td><td>{_esc(_fmt_bytes(v))}</td>"
+        f"<td>{_esc(TRADUCCION_CATEGORIAS_ESPACIO.get(k, k))}</td><td>{_esc(formatear_bytes(v))}</td>"
         for k, v in sorted(alm["categorias_bytes"].items(), key=lambda x: x[1], reverse=True)
     ]
     tabla_cat = _tabla(["Categoría", "Tamaño"], filas_cat)
 
     filas_apps = [
         f"<td><strong>{_esc(a['etiqueta'])}</strong><br><span class=\"code-sub\">{_esc(a['paquete'])}</span></td>"
-        f"<td><strong>{_esc(_fmt_bytes(a['total_bytes']))}</strong></td>"
-        f"<td>{_esc(_fmt_bytes(a['app_bytes']))}</td>"
-        f"<td>{_esc(_fmt_bytes(a['datos_bytes']))}</td>"
-        f"<td>{_esc(_fmt_bytes(a['cache_bytes']))}</td>"
+        f"<td><strong>{_esc(formatear_bytes(a['total_bytes']))}</strong></td>"
+        f"<td>{_esc(formatear_bytes(a['app_bytes']))}</td>"
+        f"<td>{_esc(formatear_bytes(a['datos_bytes']))}</td>"
+        f"<td>{_esc(formatear_bytes(a['cache_bytes']))}</td>"
         for a in alm["top_apps"]
     ]
     tabla_apps = _tabla(["Aplicación", "Total", "App", "Datos", "Caché"], filas_apps)
@@ -938,7 +932,7 @@ def _seccion_almacenamiento(alm, sec_info):
         f"<p class=\"tech-note\">Velocidad escritura reciente: "
         f"{_esc(alm['velocidad_escritura_kbs'] or 'N/D')} KB/s · "
         f"Latencia 512B: {_esc(alm['latencia_ms'] if alm['latencia_ms'] is not None else 'N/D')} ms · "
-        f"Cifrado por archivo (FBE): {'Sí' if alm['cifrado_archivos'] else 'N/D'}</p>"
+        f"Cifrado por archivo (FBE): {_si_no(alm['cifrado_archivos'], 'Sí', 'No')}</p>"
     )
     if alm["ufs_errores"]:
         err_txt = ", ".join(f"{k}={v}" for k, v in alm["ufs_errores"].items())
@@ -974,12 +968,12 @@ def _seccion_memoria(mem, sec_info):
 
     cards = "".join(
         [
-            _tarjeta_metrica("RAM total", _fmt_kb(mem["total_kb"]), f"Estado Android: {mem['estado_ram'] or 'N/D'}"),
-            _tarjeta_metrica("RAM disponible", _fmt_kb(mem["disponible_kb"]), "Lista para nuevas apps"),
+            _tarjeta_metrica("RAM total", formatear_kb(mem["total_kb"]), f"Estado Android: {mem['estado_ram'] or 'N/D'}"),
+            _tarjeta_metrica("RAM disponible", formatear_kb(mem["disponible_kb"]), "Lista para nuevas apps"),
             _tarjeta_metrica(
                 "ZRAM (RAM comprimida)",
-                f"{_fmt_kb(mem['zram_fisica_kb'])} → {_fmt_kb(mem['zram_swap_kb'])}",
-                f"De {_fmt_kb(mem['zram_total_kb'])} asignados ({zram_pct:.0f}%)",
+                f"{formatear_kb(mem['zram_fisica_kb'])} → {formatear_kb(mem['zram_swap_kb'])}",
+                f"De {formatear_kb(mem['zram_total_kb'])} asignados ({zram_pct:.0f}%)",
             ),
             _tarjeta_metrica(
                 "Presión de RAM (PSI)",
@@ -999,16 +993,16 @@ def _seccion_memoria(mem, sec_info):
 
     filas_proc = [
         f"<td><strong>{_esc(p['etiqueta'])}</strong><br><span class=\"code-sub\">{_esc(p['nombre'])} (PID {p['pid']})</span></td>"
-        f"<td>{_esc(_fmt_kb(p['pss_kb']))}</td>"
-        f"<td>{_esc(_fmt_kb(p['swap_kb']))}</td>"
+        f"<td>{_esc(formatear_kb(p['pss_kb']))}</td>"
+        f"<td>{_esc(formatear_kb(p['swap_kb']))}</td>"
         for p in mem["top_procesos"]
     ]
     tabla_proc = _tabla(["Proceso", "Memoria PSS", "En ZRAM/Swap"], filas_proc)
 
     nota_mem = (
-        f"<p class=\"tech-note\">RAM usada (dumpsys): {_esc(_fmt_kb(mem['ram_usada_kb']))} · "
-        f"RAM libre Android (con caché): {_esc(_fmt_kb(mem['ram_libre_android_kb']))} · "
-        f"RAM perdida/kernel: {_esc(_fmt_kb(mem['ram_perdida_kb']))} · "
+        f"<p class=\"tech-note\">RAM usada (dumpsys): {_esc(formatear_kb(mem['ram_usada_kb']))} · "
+        f"RAM libre Android (con caché): {_esc(formatear_kb(mem['ram_libre_android_kb']))} · "
+        f"RAM perdida/kernel: {_esc(formatear_kb(mem['ram_perdida_kb']))} · "
         f"Eventos LMKD: {lmkd_kills}.</p>"
     )
 
@@ -1096,14 +1090,13 @@ def _seccion_temperatura(rt, sec_info):
 def _seccion_estabilidad(est, sec_info):
     anormales = sum(1 for r in est["reinicios"] if r["categoria"] == "anormal")
     sin_bat = sum(1 for r in est["reinicios"] if r["categoria"] == "sin_bateria")
-    total_anr = len(est["anrs_logcat"]) + len(est["anr_archivos"])
     total_crashes = len(est["crashes_java"]) + len(est["crashes_nativos"])
 
     cards = "".join(
         [
             _tarjeta_metrica("Reinicios por fallo", str(anormales), f"Historial analizado: {len(est['reinicios'])} eventos"),
             _tarjeta_metrica("Apagados sin batería", str(sin_bat), "Descarga completa al 0%"),
-            _tarjeta_metrica("Bloqueos de app (ANR)", str(total_anr), "Pantalla congelada"),
+            _tarjeta_metrica("Bloqueos de app (ANR)", str(total_anr(est)), "Pantalla congelada"),
             _tarjeta_metrica("Cierres en log reciente", str(total_crashes), "Java y procesos nativos"),
         ]
     )
@@ -1196,7 +1189,7 @@ def _seccion_conectividad(conn, disp, sec_info):
             _tarjeta_metrica(
                 "Estado Wi-Fi",
                 wifi_txt,
-                f"Escaneo en segundo plano: {'Sí' if conn['escaneo_siempre_activo'] else 'No'}",
+                f"Escaneo en segundo plano: {_si_no(conn['escaneo_siempre_activo'], 'Sí', 'No')}",
             ),
         ]
     )
@@ -1245,35 +1238,35 @@ def _seccion_seguridad(seg, sec_info):
         if seg["antiguedad_parche_dias"] is not None
         else "Fecha del parche"
     )
-    knox_txt = "Intacto" if seg["knox_intacto"] else ("Alterado" if seg["knox_intacto"] is False else "N/A")
+    knox_txt = _si_no(seg["knox_intacto"], "Intacto", "Alterado")
     cards = "".join(
         [
             _tarjeta_metrica("Parche de seguridad", seg["parche_seguridad"] or "N/D", parche_sub),
             _tarjeta_metrica(
                 "Cifrado de datos",
-                "Activo" if seg["cifrado"] else "Inactivo",
+                _si_no(seg["cifrado"], "Activo", "Inactivo"),
                 "Protección de archivos",
             ),
             _tarjeta_metrica(
                 "Arranque verificado",
                 "Oficial (green)" if seg["arranque_verificado"] == "green" else (seg["arranque_verificado"] or "N/D"),
-                f"Bootloader: {'Bloqueado' if seg['bootloader_bloqueado'] else 'Desbloqueado / N/D'}",
+                f"Bootloader: {_si_no(seg['bootloader_bloqueado'], 'Bloqueado', 'Desbloqueado')}",
             ),
             _tarjeta_metrica(
                 "Garantía Knox / ADB",
                 knox_txt,
-                f"ADB Wi-Fi: {'Activo' if seg['adb_wifi_activo'] else 'Apagado'}",
+                f"ADB Wi-Fi: {_si_no(seg['adb_wifi_activo'], 'Activo', 'Apagado')}",
             ),
         ]
     )
 
     filas_seg = [
         f"<td>Arranque verificado (verifiedbootstate)</td><td><code>{_esc(seg['arranque_verificado'] or 'N/D')}</code></td>",
-        f"<td>Bootloader bloqueado</td><td>{'Sí' if seg['bootloader_bloqueado'] else 'No / N/D'}</td>",
-        f"<td>Knox warranty bit</td><td>{'0 (Intacto)' if seg['knox_intacto'] else ('Alterado' if seg['knox_intacto'] is False else 'N/D')}</td>",
-        f"<td>Cifrado de almacenamiento</td><td>{'Sí (encrypted)' if seg['cifrado'] else 'No'}</td>",
-        f"<td>Modo debuggable del sistema</td><td>{'Sí' if seg['debuggable'] else 'No (producción)'}</td>",
-        f"<td>ADB conectado / ADB por Wi-Fi</td><td>{'Sí' if seg['adb_conectado'] else 'No'} / {'Sí' if seg['adb_wifi_activo'] else 'No'}</td>",
+        f"<td>Bootloader bloqueado</td><td>{_si_no(seg['bootloader_bloqueado'], 'Sí', 'No')}</td>",
+        f"<td>Knox warranty bit</td><td>{_si_no(seg['knox_intacto'], '0 (Intacto)', 'Alterado')}</td>",
+        f"<td>Cifrado de almacenamiento</td><td>{_si_no(seg['cifrado'], 'Sí (encrypted)', 'No')}</td>",
+        f"<td>Modo debuggable del sistema</td><td>{_si_no(seg['debuggable'], 'Sí', 'No (producción)')}</td>",
+        f"<td>ADB conectado / ADB por Wi-Fi</td><td>{_si_no(seg['adb_conectado'], 'Sí', 'No')} / {_si_no(seg['adb_wifi_activo'], 'Sí', 'No')}</td>",
     ]
     tech = _detalle_tecnico(
         "Ver propiedades técnicas de seguridad e integridad",
@@ -1320,24 +1313,25 @@ def generar_html(datos, diag, diff=None, historial=None):
 
     ap_temp = next((s["valor_c"] for s in rt["sensores"] if s["nombre"] == "AP"), None)
     anormales = sum(1 for r in est["reinicios"] if r["categoria"] == "anormal")
+    nivel_txt = bat["nivel"] if bat["nivel"] is not None else "?"
     resumen_exec = "".join(
         [
             _tarjeta_metrica(
                 "Batería",
-                f"{bat['salud_asoc_pct']}%" if bat["salud_asoc_pct"] is not None else f"{bat['nivel'] or '?'}%",
-                f"Nivel {bat['nivel'] or '?'}% · {bat['temperatura_c'] or '?'} °C",
+                f"{bat['salud_asoc_pct']}%" if bat["salud_asoc_pct"] is not None else f"{nivel_txt}%",
+                f"Nivel {nivel_txt}% · {bat['temperatura_c'] or '?'} °C",
                 _badge(secs["bateria"]["estado"]),
             ),
             _tarjeta_metrica(
                 "Almacenamiento",
                 f"{alm['data_uso_pct']}%" if alm["data_uso_pct"] is not None else "N/D",
-                f"{_fmt_kb(alm['data_libre_kb'])} libres",
+                f"{formatear_kb(alm['data_libre_kb'])} libres",
                 _badge(secs["almacenamiento"]["estado"]),
             ),
             _tarjeta_metrica(
                 "Memoria RAM",
-                _fmt_kb(mem["total_kb"]),
-                f"{_fmt_kb(mem['disponible_kb'])} disponibles",
+                formatear_kb(mem["total_kb"]),
+                f"{formatear_kb(mem['disponible_kb'])} disponibles",
                 _badge(secs["memoria"]["estado"]),
             ),
             _tarjeta_metrica(
@@ -1348,24 +1342,24 @@ def generar_html(datos, diag, diff=None, historial=None):
             ),
             _tarjeta_metrica(
                 "Estabilidad",
-                f"{anormales} fallos graves",
+                f"{anormales} fallos graves" if secs["estabilidad"]["estado"] != "sin_datos" else "N/D",
                 f"{len(est['crashes_java']) + len(est['crashes_nativos'])} cierres puntuales",
                 _badge(secs["estabilidad"]["estado"]),
             ),
             _tarjeta_metrica(
                 "Seguridad",
-                "Intacto" if seg["arranque_verificado"] == "green" and seg["cifrado"] else "Revisar",
+                {"critico": "Revisar", "sin_datos": "N/D"}.get(secs["seguridad"]["estado"], "Intacto"),
                 f"Parche {seg['parche_seguridad'] or 'N/D'}",
                 _badge(secs["seguridad"]["estado"]),
             ),
         ]
     )
 
-    revisar = [h for h in diag["hallazgos"] if h["severidad"] in ("critico", "atencion")]
+    revisar = [h for h in diag["hallazgos"] if h["severidad"] != "bien"]
     bien = [h for h in diag["hallazgos"] if h["severidad"] == "bien"]
 
     def render_hallazgo(h):
-        b = _badge(h["severidad"], "Importante" if h["severidad"] == "critico" else ("Sugerencia" if h["severidad"] == "atencion" else "Bien"))
+        b = _badge(h["severidad"], {"critico": "Importante", "atencion": "Sugerencia", "bien": "Bien"}.get(h["severidad"]))
         det = f'<div class="finding-tech">Dato técnico: <code>{_esc(h["detalle_tecnico"])}</code></div>' if h["detalle_tecnico"] else ""
         return (
             f'<div class="finding finding-{h["severidad"]}">'
@@ -1419,7 +1413,7 @@ def generar_html(datos, diag, diff=None, historial=None):
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
       background: var(--bg); color: var(--text); line-height: 1.55;
     }
-    .container { max-width: 1060px; margin: 0 auto; display: grid; gap: 20px; }
+    .container { max-width: 1060px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
     .hero {
       background: linear-gradient(135deg, #0f172a, #1e3a8a);
       color: #fff; border-radius: 16px; padding: 24px 28px;
@@ -1523,6 +1517,18 @@ def generar_html(datos, diag, diff=None, historial=None):
     .tl-hover {
       background: #f8fafc; border: 1px solid var(--border); border-radius: 8px;
       padding: 8px 12px; font-size: 0.85rem; color: #1e293b; min-height: 36px;
+    }
+    a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible {
+      outline: 3px solid var(--accent); outline-offset: 2px;
+    }
+    @media (max-width: 600px) {
+      body { padding: 12px 10px 32px; }
+      .hero, .card { padding: 18px 16px; }
+      .hero h1 { font-size: 1.35rem; }
+      .score-box { width: 100%; }
+      .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .metric-val, .finding, li { overflow-wrap: anywhere; }
+      .tl-btn, .nav-pills a { padding: 9px 13px; }
     }
     footer { text-align: center; color: var(--muted); font-size: 0.84rem; margin-top: 8px; }
     """

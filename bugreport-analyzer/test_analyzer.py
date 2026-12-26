@@ -1,7 +1,9 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,14 +26,16 @@ from history import (  # noqa: E402
     comparar_reportes,
     construir_metrics_summary,
 )
-from html_report import generar_html  # noqa: E402
+from html_report import _json_para_script, generar_html  # noqa: E402
 from main import (  # noqa: E402
     abrir_dumpstate,
     analizar_dumpstate,
     diagnosticar,
+    ejecutar,
     main as cli_main,
     resolver_fuente,
 )
+from dumpstate_parser import sanitizar_texto, total_anr  # noqa: E402
 
 
 DUMPSTATE_SANO = """========================================================
@@ -832,7 +836,7 @@ DUMP OF SERVICE wifi:
         self.assertEqual(diff["apps_drenaje_nuevo"], [])
 
     def test_decimar_series_preserva_ultimo_punto(self):
-        from parser import _decimar_series
+        from dumpstate_parser import _decimar_series
 
         puntos = [
             {"epoch": float(i), "ap_c": 35.0 + (i == 50) * 15.0, "skin_c": 32.0, "bat_c": 30.0, "volt_mv": 4000}
@@ -843,6 +847,154 @@ DUMP OF SERVICE wifi:
         self.assertEqual(res[0]["epoch"], 0.0)
         self.assertEqual(res[-1]["epoch"], 249.0)
         self.assertTrue(any(p["epoch"] == 50.0 for p in res))
+
+
+class TestAuditoria(unittest.TestCase):
+    """Regresiones de la auditoría del 2026-12-26."""
+
+    def _diag(self, texto):
+        datos = analizar_dumpstate(io.StringIO(texto))
+        return datos, diagnosticar(datos)
+
+    def test_sin_datos_nunca_se_muestra_como_bien(self):
+        datos, diag = self._diag("== dumpstate: 2026-06-15 12:00:00\n")
+        self.assertEqual({s["estado"] for s in diag["secciones"].values()}, {"sin_datos"})
+        self.assertFalse([h for h in diag["hallazgos"] if h["severidad"] == "bien"])
+        self.assertEqual(diag["nivel_global"], "atencion")
+        self.assertEqual(diag["veredicto"], "Informe incompleto")
+        html_out = generar_html(datos, diag)
+        for afirmacion in ("Inactivo", "Desbloqueado", "Intacto", "Estándar (100%)"):
+            self.assertNotIn(afirmacion, html_out)
+
+    def test_knox_alterado_es_critico(self):
+        _, diag = self._diag(
+            DUMPSTATE_SANO.replace("[ro.boot.warranty_bit]: [0]", "[ro.boot.warranty_bit]: [1]")
+        )
+        self.assertEqual(diag["secciones"]["seguridad"]["estado"], "critico")
+        self.assertFalse(any("Sistema intacto" in h["titulo"] for h in diag["hallazgos"]))
+
+    def test_linea_cortada_o_no_numerica_no_detiene_el_analisis(self):
+        for clave in ("MemTotal", "level", "temperature", "Thermal Status", "Connectivity changes"):
+            texto, n = re.subn(rf"(?m)^(\s*){clave}:.*$", rf"\g<1>{clave}: ", DUMPSTATE_SANO)
+            self.assertGreaterEqual(n, 1, clave)
+            for variante in (texto, texto.replace(f"{clave}: ", f"{clave}: unknown")):
+                datos, diag = self._diag(variante)
+                generar_html(datos, diag)
+                self.assertEqual(datos["dispositivo"]["modelo"], "SM-DEMO1")
+
+    def test_informe_cortado_en_cualquier_punto(self):
+        for fin in range(0, len(DUMPSTATE_SANO), 7):
+            datos, diag = self._diag(DUMPSTATE_SANO[:fin])
+            generar_html(datos, diag)
+
+    def test_fin_de_throttling_no_cuenta_como_evento(self):
+        log = "------ SYSTEM LOG (logcat) ------\n" + "".join(
+            f"11-20 14:{m}:00.000  1000  2000  2000 I BrightnessThermalClamper: New thermal throttling status = {v}\n"
+            for m, v in ((10, 1), (20, 0))
+        )
+        datos, _ = self._diag("== dumpstate: 2026-11-20 15:00:00\n" + log)
+        self.assertEqual(datos["rendimiento_termico"]["eventos_throttling"], 1)
+
+    def test_anr_no_se_cuenta_dos_veces(self):
+        texto = (
+            "------ SYSTEM LOG (logcat) ------\n"
+            "11-20 14:10:00.000  1000  2000  2000 E ActivityManager: ANR in com.demo\n"
+            "------ ANR FILES (ls -lt /data/anr/) ------\n"
+            "total 120\n"
+            "-rw-rw---- 1 tombstoned system 121320 2026-11-20 14:10 trace_00\n"
+            "ls: /data/anr/x: Permission denied\n"
+        )
+        datos, diag = self._diag(texto)
+        self.assertEqual(total_anr(datos["estabilidad"]), 1)
+        self.assertEqual(construir_metrics_summary(datos, diag)["estabilidad"]["anr_total"], 1)
+
+    def test_correo_se_redacta_sin_tocar_paquetes(self):
+        self.assertNotIn("ana.perez@", sanitizar_texto("*sync*/gmail-ls/com.google/ana.perez@gmail.com"))
+        self.assertEqual(sanitizar_texto("SyncLock@com.android.x"), "SyncLock@com.android.x")
+
+    def test_json_embebido_no_abre_comentario_ni_script(self):
+        self.assertNotIn("<", _json_para_script({"t": "<!--<script></script>"}))
+
+    def test_cli_rechaza_archivos_invalidos_y_combinaciones_ambiguas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vacio = Path(tmp) / "vacio.txt"
+            vacio.write_text("", encoding="utf-8")
+            solo_cabecera = Path(tmp) / "cabecera.txt"
+            solo_cabecera.write_text("== dumpstate: 2026-06-15 12:00:00\n", encoding="utf-8")
+            zip_malo = Path(tmp) / "malo.zip"
+            zip_malo.write_text("no es zip", encoding="utf-8")
+            salida = Path(tmp) / "salida.html"
+            for ruta in (vacio, solo_cabecera, zip_malo, Path(tmp) / "no-existe"):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(ejecutar([str(ruta), "-o", str(salida)]), 1)
+                self.assertTrue(err.getvalue().startswith("Error: "))
+            self.assertFalse(salida.exists())
+            for args in (["--date", "2026-11-20", str(vacio)], ["--all", "-o", str(salida)]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    cli_main(args)
+
+    def test_cache_antigua_diff_invertido_e_informe_danado(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_dir = Path(tmp) / "report"
+            for fecha, texto in (
+                ("2026-10-01", DUMPSTATE_SANO),
+                ("2026-10-15", "archivo dañado"),
+                ("2026-11-20", DUMPSTATE_TIMELINE_Y_PRIVACIDAD),
+            ):
+                (rep_dir / fecha).mkdir(parents=True)
+                (rep_dir / fecha / "dumpstate.txt").write_text(texto, encoding="utf-8")
+                (rep_dir / fecha / "informe_diagnostico.html").write_text("viejo", encoding="utf-8")
+            resumen = rep_dir / "2026-10-01" / "metrics_summary.json"
+            resumen.write_text('{"schema_version": 1, "puntuacion_general": {}}', encoding="utf-8")
+
+            salida = io.StringIO()
+            with mock.patch("main.DIR_SCRIPT", Path(tmp)), contextlib.redirect_stdout(salida):
+                cli_main(["--all"])
+                principal = rep_dir / "2026-11-20" / "informe_diagnostico.html"
+                antes = principal.read_text(encoding="utf-8")
+                cli_main(["--diff", "2026-11-20", "2026-10-01"])
+
+            # El resumen de una versión anterior se regenera
+            self.assertEqual(json.loads(resumen.read_text(encoding="utf-8"))["schema_version"], SCHEMA_VERSION)
+            # --all rehace todos los informes de una versión anterior, no solo el primero
+            self.assertIn("2 analizado(s)", salida.getvalue())
+            # Un informe dañado se avisa y no impide comparar con el anterior válido
+            self.assertIn("Aviso: se omite 2026-10-15", salida.getvalue())
+            self.assertIn("2026-10-01 → 2026-11-20", antes)
+            # --diff siempre va de la fecha antigua a la nueva y no pisa el informe principal
+            self.assertIn("COMPARATIVA HISTÓRICA: 2026-10-01 → 2026-11-20", salida.getvalue())
+            self.assertEqual(principal.read_text(encoding="utf-8"), antes)
+            self.assertTrue((principal.parent / "informe_diagnostico_vs_2026-10-01.html").is_file())
+
+    def test_adb_no_pierde_capturas(self):
+        def adb(dispositivos, contenido_zip):
+            def run(cmd, **_):
+                if cmd[1] == "devices":
+                    return subprocess.CompletedProcess(cmd, 0, "List of devices attached\n" + dispositivos, "")
+                Path(cmd[2]).write_bytes(contenido_zip)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            return mock.patch("discovery.subprocess.run", side_effect=run)
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            rep_dir = Path(tmp)
+            # Dos teléfonos: pedir que se elija uno
+            with mock.patch.dict("os.environ"):
+                os.environ.pop("ANDROID_SERIAL", None)
+                with adb("A\tdevice\nB\tdevice\n", b""), self.assertRaisesRegex(RuntimeError, "ANDROID_SERIAL"):
+                    capturar_bugreport_adb(rep_dir, fecha_iso="2026-11-20")
+            # Si falla la extracción, el .zip capturado se conserva
+            with adb("A\tdevice\n", b"zip incompleto"), self.assertRaises(zipfile.BadZipFile):
+                capturar_bugreport_adb(rep_dir, fecha_iso="2026-11-20")
+            self.assertEqual(len(list((rep_dir / "2026-11-20").glob("*.zip"))), 1)
+            # Una segunda captura del mismo día no sobrescribe la primera
+            previo = rep_dir / "2026-11-21" / "dumpstate.txt"
+            previo.parent.mkdir()
+            previo.write_text("original", encoding="utf-8")
+            with adb("A\tdevice\n", b""), self.assertRaises(FileExistsError):
+                capturar_bugreport_adb(rep_dir, fecha_iso="2026-11-21")
+            self.assertEqual(previo.read_text(encoding="utf-8"), "original")
 
 
 if __name__ == "__main__":
