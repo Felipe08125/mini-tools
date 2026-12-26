@@ -15,9 +15,15 @@ Las reglas y convenciones viven en `AGENTS.md`; el estado de la última sesión,
 - [x] Apagados por batería agotada: restan puntos solo durante 30 días.
 - [x] CI con las pruebas.
 
+## Hito 2 — Auditoría de instagram-unfollowers (2026-12-26)
+
+- [x] Un export vacío, dañado o con otra estructura se rechaza en vez de dar listas falsas.
+- [x] Errores en una línea y aviso de entradas sin nombre de usuario.
+- [x] Enlaces con parámetros leídos correctamente.
+- [x] Pruebas, incluidas en la CI, y rango de fechas explicado en el README.
+
 ## Pendiente de decidir
 
 - [ ] Dividir `analizar_dumpstate` (unas 1.300 líneas) en un manejador por sección. Conviene hacerlo cuando se
   agregue la próxima sección, comparando la salida con informes reales antes y después.
 - [ ] Limitar por fecha los reinicios por fallo: hoy cuenta todo el historial del teléfono.
-- [ ] Auditar `instagram-unfollowers` (sin pruebas).

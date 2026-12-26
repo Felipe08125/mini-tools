@@ -7,7 +7,7 @@ Colección de scripts utilitarios independientes en Python.
 - **Stack:** Python 3.8+ (exclusivamente biblioteca estándar, sin dependencias externas).
 - **Estructura:**
   - `bugreport-analyzer/`: `main.py`, `discovery.py`, `dumpstate_parser.py`, `history.py`, `html_report.py`, `test_analyzer.py`, `README.md`.
-  - `instagram-unfollowers/`: `main.py`, `README.md`.
+  - `instagram-unfollowers/`: `main.py`, `test_main.py`, `README.md`.
   - `README.md`: índice general del repositorio.
 
 ## Comandos
@@ -16,7 +16,9 @@ Colección de scripts utilitarios independientes en Python.
 - **Ejecución:**
   - `python3 bugreport-analyzer/main.py` (admite `--date`, `--all`, `--diff`, `--adb`)
   - `python3 instagram-unfollowers/main.py`
-- **Tests:** `python3 -m unittest discover -s bugreport-analyzer -p 'test_*.py' -v`
+- **Tests** (uno por herramienta):
+  - `python3 -m unittest discover -s bugreport-analyzer -p 'test_*.py' -v`
+  - `python3 -m unittest discover -s instagram-unfollowers -p 'test_*.py' -v`
 - **Linter:** sin linter configurado en el repositorio.
 - **CI:** `.github/workflows/verify.yml` corre las pruebas en cada push a `main` y en cada pull request.
 
