@@ -102,6 +102,9 @@ MOTIVOS_REINICIO_NORMAL = {
     "silent",
 }
 
+# Los apagados por batería agotada más antiguos que esto siguen en el historial, pero no restan puntos
+DIAS_APAGADO_RECIENTE = 30
+
 MOTIVOS_SIN_BATERIA = {"no power", "low battery", "low_battery"}
 
 MOTIVOS_ANORMALES = (
@@ -2304,7 +2307,17 @@ def diagnosticar(datos):
     asoc = bat["salud_asoc_pct"]
     temp_bat = bat["temperatura_c"]
     ciclos = bat["ciclos"]
-    apagados_cero = sum(1 for r in est["reinicios"] if r["categoria"] == "sin_bateria")
+    fecha_informe = _parsear_fecha_str_wall_epoch(datos["dispositivo"]["fecha_informe"])
+
+    def _es_reciente(fecha):
+        epoch = _parsear_fecha_str_wall_epoch(fecha)
+        if epoch is None or fecha_informe is None:
+            return True  # sin fecha no se puede descartar
+        return fecha_informe - epoch <= DIAS_APAGADO_RECIENTE * 86400
+
+    apagados_cero = sum(
+        1 for r in est["reinicios"] if r["categoria"] == "sin_bateria" and _es_reciente(r["fecha"])
+    )
 
     if asoc is not None:
         if asoc >= 90:
@@ -2396,10 +2409,10 @@ def diagnosticar(datos):
         agregar(
             "atencion",
             "Batería",
-            f"{apagados_cero} apagados por batería agotada al 0%",
-            "El historial muestra varias veces en que el teléfono se apagó completamente por quedarse sin energía.",
+            f"{apagados_cero} apagados por batería agotada en los últimos {DIAS_APAGADO_RECIENTE} días",
+            "El teléfono se apagó por completo varias veces por quedarse sin energía.",
             "Procura cargarlo antes de llegar al 10–15% para evitar estrés innecesario en la batería.",
-            f"Eventos 'no power' registrados: {apagados_cero}",
+            f"Eventos 'no power' recientes: {apagados_cero}",
         )
 
     resumen_bat = f"Nivel {bat['nivel'] if bat['nivel'] is not None else '?'}%"

@@ -887,6 +887,21 @@ class TestAuditoria(unittest.TestCase):
             datos, diag = self._diag(DUMPSTATE_SANO[:fin])
             generar_html(datos, diag)
 
+    def test_apagados_sin_bateria_restan_solo_30_dias(self):
+        def diagnostico(*fechas):
+            datos = analizar_dumpstate(io.StringIO(DUMPSTATE_SANO))  # informe del 2026-06-15 12:00:00
+            datos["estabilidad"]["reinicios"] = [
+                {"fecha": f, "tipo": "SHUTDOWN", "motivo": "no power", "categoria": "sin_bateria"} for f in fechas
+            ]
+            diag = diagnosticar(datos)
+            return diag["puntuacion"], any("batería agotada" in h["titulo"] for h in diag["hallazgos"])
+
+        limpio, _ = diagnostico()
+        limite, vencido = "2026-05-16 12:00:00-0300", "2026-05-16 11:59:59-0300"
+        self.assertEqual(diagnostico(limite, limite), (limpio - 3, True))
+        self.assertEqual(diagnostico(vencido, limite), (limpio, False))
+        self.assertEqual(diagnostico("sin fecha", limite), (limpio - 3, True))
+
     def test_fin_de_throttling_no_cuenta_como_evento(self):
         log = "------ SYSTEM LOG (logcat) ------\n" + "".join(
             f"11-20 14:{m}:00.000  1000  2000  2000 I BrightnessThermalClamper: New thermal throttling status = {v}\n"

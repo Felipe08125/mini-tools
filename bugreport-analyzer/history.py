@@ -6,7 +6,7 @@ from dumpstate_parser import nombre_amigable, sanitizar_texto, total_anr
 
 
 # Subir al cambiar cómo se calcula una métrica: los resúmenes guardados se regeneran solos
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _contar_anr_crashes_por_app(est):

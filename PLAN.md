@@ -12,11 +12,12 @@ Las reglas y convenciones viven en `AGENTS.md`; el estado de la última sesión,
 - [x] Resúmenes de versiones anteriores regenerados según `SCHEMA_VERSION`.
 - [x] Informe HTML legible en 390 px, con foco visible y botones con estado accesible.
 - [x] Compatible de verdad con Python 3.8 y 3.9 (`parser.py` chocaba con un módulo interno de Python).
+- [x] Apagados por batería agotada: restan puntos solo durante 30 días.
 - [x] CI con las pruebas.
 
 ## Pendiente de decidir
 
 - [ ] Dividir `analizar_dumpstate` (unas 1.300 líneas) en un manejador por sección. Conviene hacerlo cuando se
   agregue la próxima sección, comparando la salida con informes reales antes y después.
-- [ ] Limitar por fecha los apagados y reinicios que restan puntos: hoy cuenta todo el historial del teléfono.
+- [ ] Limitar por fecha los reinicios por fallo: hoy cuenta todo el historial del teléfono.
 - [ ] Auditar `instagram-unfollowers` (sin pruebas).
