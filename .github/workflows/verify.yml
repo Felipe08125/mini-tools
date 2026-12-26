@@ -19,3 +19,4 @@ jobs:
           persist-credentials: false
       # Biblioteca estándar solamente: basta el Python que trae el runner.
       - run: python3 -m unittest discover -s bugreport-analyzer -p 'test_*.py'
+      - run: python3 -m unittest discover -s instagram-unfollowers -p 'test_*.py'
