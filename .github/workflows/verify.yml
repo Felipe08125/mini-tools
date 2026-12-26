@@ -1,0 +1,21 @@
+# Corre las pruebas en cada push a main y en cada pull request.
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      # Fijado a un commit: una etiqueta movida no puede cambiar el código que corre aquí.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Biblioteca estándar solamente: basta el Python que trae el runner.
+      - run: python3 -m unittest discover -s bugreport-analyzer -p 'test_*.py'
